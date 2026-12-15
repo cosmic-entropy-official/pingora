@@ -258,10 +258,13 @@ impl RequestHeader {
     /// This API is to allow supporting non UTF-8 cases.
     pub fn set_raw_path(&mut self, path: &[u8]) -> Result<()> {
         if let Ok(p) = std::str::from_utf8(path) {
-            let uri = Uri::builder()
-                .path_and_query(p)
-                .build()
-                .explain_err(InvalidHTTPHeader, |_| format!("invalid uri {}", p))?;
+            let uri = match absolute_form(p) {
+                Some(uri) => uri,
+                None => Uri::builder()
+                    .path_and_query(p)
+                    .build()
+                    .explain_err(InvalidHTTPHeader, |_| format!("invalid uri {}", p))?,
+            };
             self.base.uri = uri;
             // keep raw_path empty, no need to store twice
         } else {
@@ -758,8 +761,45 @@ fn case_header_iter<'a>(
     })
 }
 
+/// Parse an absolute-form request target (`http://host/path`), which RFC 9112 3.2.2 says
+/// a server MUST accept. The URI keeps scheme and authority; a missing path becomes `/`
+/// so that [RequestHeader::raw_path()] (the origin-form sent upstream) is always set.
+fn absolute_form(p: &str) -> Option<Uri> {
+    if p.starts_with('/') || p == "*" {
+        return None;
+    }
+    let uri = Uri::try_from(p).ok()?;
+    uri.scheme()?;
+    uri.authority()?;
+    let mut parts = uri.into_parts();
+    let pq = parts.path_and_query.take();
+    parts.path_and_query = Some(match pq {
+        Some(pq) if pq.as_str().starts_with('/') => pq,
+        Some(pq) => format!("/{}", pq.as_str()).parse().ok()?,
+        None => http::uri::PathAndQuery::from_static("/"),
+    });
+    Uri::from_parts(parts).ok()
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn absolute_form_target() {
+        let mut req = RequestHeader::build("GET", b"/", None).unwrap();
+        req.set_raw_path(b"http://example.com:8080/a/b?c=d")
+            .unwrap();
+        assert_eq!(req.uri.host(), Some("example.com"));
+        assert_eq!(req.uri.port_u16(), Some(8080));
+        assert_eq!(req.raw_path(), b"/a/b?c=d");
+        req.set_raw_path(b"https://example.com").unwrap();
+        assert_eq!(req.raw_path(), b"/");
+        req.set_raw_path(b"http://example.com?q").unwrap();
+        assert_eq!(req.raw_path(), b"/?q");
+        req.set_raw_path(b"*").unwrap();
+        assert_eq!(req.raw_path(), b"*");
+        assert!(req.uri.authority().is_none());
+    }
+
     use super::*;
 
     #[test]

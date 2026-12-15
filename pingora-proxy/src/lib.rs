@@ -233,9 +233,15 @@ where
             Err(mut e) => {
                 e.as_down();
                 error!("Fail to proxy: {e}");
-                if matches!(e.etype, InvalidHTTPHeader) {
+                let code = match e.etype {
+                    InvalidHTTPHeader => Some(400),
+                    // 414, 431, 501, 505 from request parsing
+                    HTTPStatus(code) => Some(code),
+                    _ => None,
+                };
+                if let Some(code) = code {
                     downstream_session
-                        .respond_error(400)
+                        .respond_error(code)
                         .await
                         .unwrap_or_else(|e| {
                             error!("failed to send error response to downstream: {e}");
