@@ -223,6 +223,31 @@ impl Session {
     }
 
     /// Write the response body to client
+    /// Whether [`Self::write_body_sendfile()`] can send `len` body bytes now. Only HTTP/1.x
+    /// sessions with a `Content-Length` body on a stream that supports
+    /// [`SendFile`](crate::protocols::sendfile::SendFile) qualify.
+    pub fn can_sendfile(&self, len: usize) -> bool {
+        match self {
+            Self::H1(s) => s.can_sendfile(len),
+            _ => false,
+        }
+    }
+
+    /// Write `len` body bytes from `file` at `offset` without copying them through user
+    /// space. Returns `Ok(false)` and writes nothing when [`Self::can_sendfile()`] is false.
+    /// This does not end the body: call [`Self::finish_body()`] afterwards.
+    pub async fn write_body_sendfile(
+        &mut self,
+        file: &std::fs::File,
+        offset: u64,
+        len: usize,
+    ) -> Result<bool> {
+        match self {
+            Self::H1(s) => s.write_body_sendfile(file, offset, len).await,
+            _ => Ok(false),
+        }
+    }
+
     pub async fn write_response_body(&mut self, data: Bytes, end: bool) -> Result<()> {
         if data.is_empty() && !end {
             // writing 0 byte to a chunked encoding h1 would finish the stream

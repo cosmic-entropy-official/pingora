@@ -468,6 +468,25 @@ pub trait ProxyHttp {
         Ok(())
     }
 
+    /// Decide whether a cache hit may send its body with zero-copy `sendfile(2)` when the
+    /// storage offers the body as a file region
+    /// ([`HandleHit::file_region()`](pingora_cache::storage::HandleHit::file_region)).
+    ///
+    /// When this returns `true` and the hit qualifies (HTTP/1.x downstream, `Content-Length`
+    /// body, a stream that supports sendfile, no multipart range, no body-transforming
+    /// downstream module such as compression), [Self::response_body_filter()] is **not**
+    /// called for the body of that hit. Return `true` only when that filter would not
+    /// change the body; `len` is the number of body bytes that will be sent (e.g. for
+    /// byte accounting). Defaults to `false`.
+    fn cache_hit_sendfile_filter(
+        &self,
+        _session: &Session,
+        _len: usize,
+        _ctx: &mut Self::CTX,
+    ) -> bool {
+        false
+    }
+
     /// Similar to [Self::response_filter()] but for response body chunks
     fn response_body_filter(
         &self,
