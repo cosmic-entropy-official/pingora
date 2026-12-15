@@ -39,6 +39,11 @@ use crate::utils::{BufRef, KVRef};
 /// The HTTP 1.x server session
 pub struct HttpSession {
     underlying_stream: Stream,
+    /// A serialized final response header that was not written yet because body bytes
+    /// follow (see [`HttpSession::write_response_header()`]). It goes out in the same write
+    /// as the first body bytes, or before any other write, flush, shutdown or hand-off of
+    /// the stream.
+    pending_header: Option<BytesMut>,
     /// The buf that holds the raw request header + possibly a portion of request body
     /// Request body can appear here because they could arrive with the same read() that
     /// sends the request header.
@@ -99,6 +104,7 @@ impl HttpSession {
 
         HttpSession {
             underlying_stream,
+            pending_header: None,
             buf: Bytes::new(), // zero size, with be replaced by parsed header later
             raw_header: None,
             preread_body: None,
@@ -535,21 +541,41 @@ impl HttpSession {
 
         let mut write_buf = BytesMut::with_capacity(INIT_HEADER_BUF_SIZE);
         http_resp_header_to_buf(&header, &mut write_buf).unwrap();
+        self.write_pending_header().await?;
+        if !flush && !self.body_writer.finished() {
+            // Body bytes follow and the header would only sit in the stream's write buffer
+            // until then. Hold it back so it goes out in the same write as the first body
+            // bytes: a body larger than the buffer's free space would otherwise make the
+            // buffer send the header on its own, one extra syscall per response.
+            self.response_written = Some(header);
+            self.body_bytes_sent += write_buf.len();
+            self.pending_header = Some(write_buf);
+            return Ok(());
+        }
         match self.underlying_stream.write_all(&write_buf).await {
             Ok(()) => {
                 // flush the stream if 1xx header or there is no response body
-                if flush || self.body_writer.finished() {
-                    self.underlying_stream
-                        .flush()
-                        .await
-                        .or_err(WriteError, "flushing response header")?;
-                }
+                self.underlying_stream
+                    .flush()
+                    .await
+                    .or_err(WriteError, "flushing response header")?;
                 self.response_written = Some(header);
                 self.body_bytes_sent += write_buf.len();
                 Ok(())
             }
             Err(e) => Error::e_because(WriteError, "writing response header", e),
         }
+    }
+
+    /// Write a held-back response header into the stream (buffered, not flushed).
+    async fn write_pending_header(&mut self) -> Result<()> {
+        if let Some(h) = self.pending_header.take() {
+            self.underlying_stream
+                .write_all(&h)
+                .await
+                .or_err(WriteError, "writing response header")?;
+        }
+        Ok(())
     }
 
     /// Return the response header if it is already sent.
@@ -684,10 +710,18 @@ impl HttpSession {
     }
 
     async fn do_write_body(&mut self, buf: &[u8]) -> Result<Option<usize>> {
-        let written = self
-            .body_writer
-            .write_body(&mut self.underlying_stream, buf)
-            .await;
+        let written = match self.pending_header.take() {
+            Some(h) => {
+                self.body_writer
+                    .write_body_with_prefix(&mut self.underlying_stream, &h, buf)
+                    .await
+            }
+            None => {
+                self.body_writer
+                    .write_body(&mut self.underlying_stream, buf)
+                    .await
+            }
+        };
 
         if let Ok(Some(num_bytes)) = written {
             self.body_bytes_sent += num_bytes;
@@ -715,10 +749,18 @@ impl HttpSession {
             return Ok(None);
         }
 
-        let written = self
-            .body_writer
-            .write_body(&mut self.underlying_stream, &self.body_write_buf)
-            .await;
+        let written = match self.pending_header.take() {
+            Some(h) => {
+                self.body_writer
+                    .write_body_with_prefix(&mut self.underlying_stream, &h, &self.body_write_buf)
+                    .await
+            }
+            None => {
+                self.body_writer
+                    .write_body(&mut self.underlying_stream, &self.body_write_buf)
+                    .await
+            }
+        };
 
         if let Ok(Some(num_bytes)) = written {
             self.body_bytes_sent += num_bytes;
@@ -752,6 +794,7 @@ impl HttpSession {
     /// For chunked encoding response, this call will also send the last chunk.
     /// For upgraded sessions, this call will also close the reading of the client body.
     pub async fn finish_body(&mut self) -> Result<Option<usize>> {
+        self.write_pending_header().await?;
         let res = self.body_writer.finish(&mut self.underlying_stream).await?;
         self.underlying_stream
             .flush()
@@ -892,6 +935,7 @@ impl HttpSession {
     /// Close the connection abruptly. This allows to signal the client that the connection is closed
     /// before dropping [`HttpSession`]
     pub async fn shutdown(&mut self) {
+        let _ = self.write_pending_header().await;
         let _ = self.underlying_stream.shutdown().await;
     }
 
@@ -1025,6 +1069,7 @@ impl HttpSession {
             }
             _ => {
                 self.drain_request_body().await?;
+                self.write_pending_header().await?;
                 Ok(Some(self.underlying_stream))
             }
         }
@@ -1100,6 +1145,9 @@ impl HttpSession {
                 HttpTask::Failed(e) => {
                     // flush the data we have and quit
                     self.write_body_buf().await.map_err(|e| e.into_down())?;
+                    self.write_pending_header()
+                        .await
+                        .map_err(|e| e.into_down())?;
                     self.underlying_stream
                         .flush()
                         .await
@@ -1124,7 +1172,18 @@ impl HttpSession {
     /// Consume `self`, the underlying stream will be returned and can be used
     /// directly, for example, in the case of HTTP upgrade. The stream is not
     /// flushed prior to being returned.
-    pub fn into_inner(self) -> Stream {
+    pub fn into_inner(mut self) -> Stream {
+        if let Some(h) = self.pending_header.take() {
+            // A held-back header fits the stream's write buffer unless it is unusually
+            // large, so this completes without I/O; otherwise it is written directly.
+            use futures::FutureExt;
+            if !matches!(
+                self.underlying_stream.write_all(&h).now_or_never(),
+                Some(Ok(()))
+            ) {
+                warn!("could not write the pending response header before into_inner()");
+            }
+        }
         self.underlying_stream
     }
 }
@@ -1865,6 +1924,90 @@ mod tests_stream {
         assert_eq!(wire_body.len(), n);
         let n = http_stream.finish_body().await.unwrap().unwrap();
         assert_eq!(wire_body.len(), n);
+    }
+
+    #[tokio::test]
+    async fn header_held_back_until_first_body_write() {
+        let read_wire = b"GET / HTTP/1.1\r\n\r\n";
+        let wire_header = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n";
+        let mut wire = wire_header.to_vec();
+        wire.extend_from_slice(b"ab");
+        let mock_io = Builder::new()
+            .read(read_wire)
+            .write(&wire)
+            .write(b"cd")
+            .build();
+        let mut http_stream = HttpSession::new(Box::new(mock_io));
+        http_stream.read_request().await.unwrap();
+        http_stream.update_resp_headers = false;
+        let mut resp = ResponseHeader::build(StatusCode::OK, None).unwrap();
+        resp.append_header("Content-Length", "4").unwrap();
+        http_stream
+            .write_response_header(Box::new(resp))
+            .await
+            .unwrap();
+        // State is updated right away even though nothing was written yet.
+        assert_eq!(http_stream.response_written().unwrap().status, 200);
+        assert!(http_stream.pending_header.is_some());
+        assert_eq!(http_stream.write_body(b"ab").await.unwrap(), Some(2));
+        assert!(http_stream.pending_header.is_none());
+        assert_eq!(http_stream.write_body(b"cd").await.unwrap(), Some(2));
+        assert_eq!(http_stream.finish_body().await.unwrap(), Some(4));
+        assert_eq!(http_stream.body_bytes_sent(), wire_header.len() + 4);
+    }
+
+    #[tokio::test]
+    async fn duplex_vec_sends_held_back_header_with_body() {
+        let read_wire = b"GET / HTTP/1.1\r\n\r\n";
+        let mut wire = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n".to_vec();
+        wire.extend_from_slice(b"abcd");
+        let mock_io = Builder::new().read(read_wire).write(&wire).build();
+        let mut http_stream = HttpSession::new(Box::new(mock_io));
+        http_stream.read_request().await.unwrap();
+        http_stream.update_resp_headers = false;
+        let mut resp = ResponseHeader::build(StatusCode::OK, None).unwrap();
+        resp.append_header("Content-Length", "4").unwrap();
+        let end = http_stream
+            .response_duplex_vec(vec![
+                HttpTask::Header(Box::new(resp), false),
+                HttpTask::Body(Some(Bytes::from_static(b"ab")), false),
+                HttpTask::Body(Some(Bytes::from_static(b"cd")), true),
+            ])
+            .await
+            .unwrap();
+        assert!(end);
+        assert_eq!(http_stream.body_writer.body_mode, BodyMode::Complete(4));
+    }
+
+    #[tokio::test]
+    async fn held_back_header_is_written_on_finish_and_shutdown() {
+        // Content-Length promised but the body never comes: finish_body still writes the
+        // header before reporting the premature end.
+        let read_wire = b"GET / HTTP/1.1\r\n\r\n";
+        let wire_header = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n";
+        let mock_io = Builder::new().read(read_wire).write(wire_header).build();
+        let mut http_stream = HttpSession::new(Box::new(mock_io));
+        http_stream.read_request().await.unwrap();
+        http_stream.update_resp_headers = false;
+        let mut resp = ResponseHeader::build(StatusCode::OK, None).unwrap();
+        resp.append_header("Content-Length", "4").unwrap();
+        http_stream
+            .write_response_header(Box::new(resp.clone()))
+            .await
+            .unwrap();
+        assert!(http_stream.finish_body().await.is_err());
+        assert!(http_stream.pending_header.is_none());
+
+        let mock_io = Builder::new().read(read_wire).write(wire_header).build();
+        let mut http_stream = HttpSession::new(Box::new(mock_io));
+        http_stream.read_request().await.unwrap();
+        http_stream.update_resp_headers = false;
+        http_stream
+            .write_response_header(Box::new(resp))
+            .await
+            .unwrap();
+        http_stream.shutdown().await;
+        assert!(http_stream.pending_header.is_none());
     }
 
     #[tokio::test]

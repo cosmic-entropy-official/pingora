@@ -920,6 +920,50 @@ impl BodyWriter {
         }
     }
 
+    /// Like [`Self::write_body()`], with `prefix` (such as a response header that was held
+    /// back) written ahead of the body. With a known content length both go out in one
+    /// vectored write; `prefix` does not count toward the body length.
+    pub async fn write_body_with_prefix<S>(
+        &mut self,
+        stream: &mut S,
+        prefix: &[u8],
+        buf: &[u8],
+    ) -> Result<Option<usize>>
+    where
+        S: AsyncWrite + Unpin + Send,
+    {
+        match self.body_mode {
+            BM::ContentLength(total, written) if !prefix.is_empty() && written < total => {
+                let to_write = buf.len().min(total - written);
+                if to_write < buf.len() {
+                    warn!("Trying to write data over content-length: {total}");
+                }
+                let mut out = Buf::chain(prefix, &buf[..to_write]);
+                stream
+                    .write_vec_all(&mut out)
+                    .await
+                    .or_err(WriteError, "while writing body")?;
+                self.body_mode = BM::ContentLength(total, written + to_write);
+                if self.finished() {
+                    stream.flush().await.or_err(WriteError, "flushing body")?;
+                }
+                Ok(Some(to_write))
+            }
+            _ => {
+                if !prefix.is_empty() {
+                    stream
+                        .write_all(prefix)
+                        .await
+                        .or_err(WriteError, "writing response header")?;
+                }
+                if buf.is_empty() {
+                    return Ok(None);
+                }
+                self.write_body(stream, buf).await
+            }
+        }
+    }
+
     pub fn finished(&self) -> bool {
         match self.body_mode {
             BM::Complete(_) => true,
