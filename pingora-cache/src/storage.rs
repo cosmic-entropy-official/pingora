@@ -101,6 +101,17 @@ pub trait Storage {
     fn as_any(&self) -> &(dyn Any + Send + Sync + 'static);
 }
 
+/// A region of an open file holding (part of) a cached body. See
+/// [`HandleHit::file_region()`].
+#[derive(Debug, Clone, Copy)]
+pub struct FileRegion<'a> {
+    pub file: &'a std::fs::File,
+    /// Byte offset of the region in `file`.
+    pub offset: u64,
+    /// Length of the region in bytes.
+    pub len: usize,
+}
+
 /// Cache hit handling trait
 #[async_trait]
 pub trait HandleHit {
@@ -148,6 +159,17 @@ pub trait HandleHit {
     fn seek_multipart(&mut self, start: usize, end: Option<usize>) -> Result<()> {
         // to prevent impl can_seek() without impl seek
         self.seek(start, end)
+    }
+
+    /// The remaining body (after any [`Self::seek()`]) as a region of a file, so the
+    /// proxy can send it with zero-copy `sendfile(2)` instead of calling
+    /// [`Self::read_body()`].
+    ///
+    /// Returning `Some` is only an offer: the proxy may still read the body through
+    /// `read_body()` (HTTP/2, body filters, multipart ranges, unsupported streams), so a
+    /// handler must support both. The default is `None`.
+    fn file_region(&self) -> Option<FileRegion<'_>> {
+        None
     }
 
     // TODO: fn is_stream_hit()
