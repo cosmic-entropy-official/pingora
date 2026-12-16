@@ -144,8 +144,11 @@ impl HttpSession {
                 /* NOTE: this check only blocks second read. The first large read is allowed
                 since the buf is already allocated. The goal is to avoid slowly bloating
                 this buffer */
+                // RFC 9112 3: 414 when the request line alone is too long; RFC 6585 5: 431
+                // for oversized header fields.
+                let code = if buf.contains(&b'\n') { 431 } else { 414 };
                 return Error::e_explain(
-                    InvalidHTTPHeader,
+                    HTTPStatus(code),
                     format!("Request header larger than {MAX_HEADER_SIZE}"),
                 );
             }
@@ -227,12 +230,24 @@ impl HttpSession {
                         // while header_refs doesn't as it is still empty
                         let _num_headers = populate_headers(base, &mut header_refs, req.headers);
 
-                        let mut request_header = Box::new(RequestHeader::build(
-                            req.method.unwrap_or(""),
-                            // we path httparse to allow unsafe bytes in the str
-                            req.path.unwrap_or("").as_bytes(),
-                            Some(req.headers.len()),
-                        )?);
+                        let http10 = req.version == Some(0);
+                        let path = req.path.unwrap_or("");
+                        let mut request_header = Box::new(
+                            RequestHeader::build(
+                                req.method.unwrap_or(""),
+                                // we path httparse to allow unsafe bytes in the str
+                                path.as_bytes(),
+                                Some(req.headers.len()),
+                            )
+                            .map_err(|e| {
+                                // RFC 9112 3: a target longer than we can parse gets 414.
+                                if path.len() >= MAX_URI_LEN {
+                                    Error::explain(HTTPStatus(414), "request-target too long")
+                                } else {
+                                    e
+                                }
+                            })?,
+                        );
 
                         request_header.set_version(match req.version {
                             Some(1) => Version::HTTP_11,
@@ -261,6 +276,20 @@ impl HttpSession {
                         let contains_content_length =
                             request_header.headers.contains_key(CONTENT_LENGTH);
 
+                        // RFC 9112 6.1, 6.3: framing the body reader cannot follow must not
+                        // be guessed at (request smuggling). Chunked must be the final
+                        // transfer coding (else 400); other codings are not implemented (501).
+                        // Content-Length must be a plain number.
+                        let mut faulty_framing = false;
+                        if contains_transfer_encoding {
+                            check_request_transfer_encoding(&request_header.headers)?;
+                            // With Content-Length too, or in HTTP/1.0, the message is
+                            // processed and the connection closed after it.
+                            faulty_framing = contains_content_length || http10;
+                        } else if contains_content_length {
+                            check_content_length_syntax(&request_header.headers)?;
+                        }
+
                         // Transfer encoding overrides content length, so when
                         // both are present, we can remove content length. This
                         // is per https://datatracker.ietf.org/doc/html/rfc9112#section-6.3
@@ -274,6 +303,9 @@ impl HttpSession {
                         self.body_reader.reinit();
                         self.response_written = None;
                         self.respect_keepalive();
+                        if faulty_framing {
+                            self.set_keepalive(None);
+                        }
                         self.validate_request()?;
 
                         return Ok(Some(s));
@@ -282,6 +314,13 @@ impl HttpSession {
                         break; /* continue the read loop */
                     }
                     HeaderParseState::Invalid(e) => match e {
+                        httparse::Error::Version if fix_minor_version(&mut buf) => {
+                            // HTTP/1.x with x > 1: processed as HTTP/1.1 (RFC 9110 2.5).
+                            continue;
+                        }
+                        httparse::Error::Version if other_major_version(&buf) => {
+                            return Error::e_explain(HTTPStatus(505), "HTTP version not supported");
+                        }
                         httparse::Error::Token | httparse::Error::Version => {
                             // try to escape URI
                             if let Some(new_buf) = escape_illegal_request_line(&buf) {
@@ -1399,6 +1438,77 @@ fn http_resp_header_to_buf(
 
     buf.put_slice(CRLF);
     Ok(())
+}
+
+/// Longest request-target `http::Uri` accepts.
+const MAX_URI_LEN: usize = (u16::MAX - 1) as usize;
+
+/// Request `Transfer-Encoding` rules (RFC 9112 6.1, 6.3): `chunked` must be the final
+/// coding (400 otherwise), and the body reader implements no other coding (501).
+fn check_request_transfer_encoding(headers: &http::HeaderMap) -> Result<()> {
+    let codings: Vec<&[u8]> = headers
+        .get_all(TRANSFER_ENCODING)
+        .iter()
+        .flat_map(|v| v.as_bytes().split(|c| *c == b','))
+        .map(|c| c.trim_ascii())
+        .filter(|c| !c.is_empty())
+        .collect();
+    let last_chunked = codings
+        .last()
+        .is_some_and(|c| c.eq_ignore_ascii_case(b"chunked"));
+    if !last_chunked {
+        return Error::e_explain(
+            InvalidHTTPHeader,
+            "request transfer-encoding does not end with chunked",
+        );
+    }
+    if codings.len() > 1 {
+        return Error::e_explain(HTTPStatus(501), "transfer-coding not implemented");
+    }
+    Ok(())
+}
+
+/// `Content-Length = 1*DIGIT` (RFC 9110 8.6); anything else is unrecoverable framing.
+fn check_content_length_syntax(headers: &http::HeaderMap) -> Result<()> {
+    for v in headers.get_all(CONTENT_LENGTH) {
+        let b = v.as_bytes();
+        if b.is_empty() || !b.iter().all(u8::is_ascii_digit) {
+            return Error::e_explain(InvalidHTTPHeader, "invalid content-length");
+        }
+    }
+    Ok(())
+}
+
+/// The request line's `HTTP/x.y` version bytes (without the line ending).
+fn request_line_version(buf: &[u8]) -> Option<(usize, &[u8])> {
+    let end = buf.iter().position(|c| *c == b'\n')?;
+    let line = buf[..end].strip_suffix(b"\r").unwrap_or(&buf[..end]);
+    let start = line.iter().rposition(|c| *c == b' ')? + 1;
+    Some((start, &line[start..]))
+}
+
+/// Rewrite `HTTP/1.x` (x > 1) to `HTTP/1.1` in place. Returns whether it did.
+fn fix_minor_version(buf: &mut BytesMut) -> bool {
+    let Some((start, v)) = request_line_version(buf) else {
+        return false;
+    };
+    if v.len() == 8 && v.starts_with(b"HTTP/1.") && v[7].is_ascii_digit() && v[7] > b'1' {
+        buf[start + 7] = b'1';
+        return true;
+    }
+    false
+}
+
+/// Whether the request line names a well-formed HTTP version other than 1.x.
+fn other_major_version(buf: &[u8]) -> bool {
+    request_line_version(buf).is_some_and(|(_, v)| {
+        v.len() == 8
+            && v.starts_with(b"HTTP/")
+            && v[5].is_ascii_digit()
+            && v[6] == b'.'
+            && v[7].is_ascii_digit()
+            && v[5] != b'1'
+    })
 }
 
 #[cfg(test)]
@@ -2536,5 +2646,44 @@ mod test_sendfile {
         session.write_response_header(Box::new(resp)).await.unwrap();
         assert!(!session.can_sendfile(3));
         assert!(!session.write_body_sendfile(&file, 0, 3).await.unwrap());
+    }
+}
+
+#[cfg(test)]
+mod test_request_framing {
+    use super::*;
+
+    #[test]
+    fn request_framing_checks() {
+        let te = |v: &[&str]| {
+            let mut h = http::HeaderMap::new();
+            for x in v {
+                h.append(TRANSFER_ENCODING, x.parse().unwrap());
+            }
+            check_request_transfer_encoding(&h).map_err(|e| e.etype().clone())
+        };
+        assert!(te(&["chunked"]).is_ok());
+        assert!(te(&["Chunked "]).is_ok());
+        assert_eq!(te(&["gzip"]), Err(InvalidHTTPHeader));
+        assert_eq!(te(&["chunked, gzip"]), Err(InvalidHTTPHeader));
+        assert_eq!(te(&["gzip, chunked"]), Err(HTTPStatus(501)));
+        assert_eq!(te(&["gzip", "chunked"]), Err(HTTPStatus(501)));
+
+        let cl = |v: &str| {
+            let mut h = http::HeaderMap::new();
+            h.insert(CONTENT_LENGTH, v.parse().unwrap());
+            check_content_length_syntax(&h).is_ok()
+        };
+        assert!(cl("0") && cl("123"));
+        assert!(!cl("+3") && !cl("3, 3") && !cl("-1") && !cl("0x10"));
+
+        let mut b = BytesMut::from(&b"GET / HTTP/1.7\r\nHost: a\r\n\r\n"[..]);
+        assert!(fix_minor_version(&mut b));
+        assert!(b.starts_with(b"GET / HTTP/1.1\r\n"));
+        let mut b = BytesMut::from(&b"GET / HTTP/1.1\r\n"[..]);
+        assert!(!fix_minor_version(&mut b));
+        assert!(other_major_version(b"GET / HTTP/2.0\r\n"));
+        assert!(!other_major_version(b"GET / HTTP/1.0\r\n"));
+        assert!(!other_major_version(b"GET / FOO\r\n"));
     }
 }
