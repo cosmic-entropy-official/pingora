@@ -104,6 +104,49 @@ pub type ProcessCustomSession<SV, C> = Arc<
         + 'static,
 >;
 
+/// A [`Notify`] split into per-thread shards.
+///
+/// Every keep-alive request waits on the shutdown notification while it reads the next
+/// request header, which registers (and on drop removes) a waiter under the `Notify`'s
+/// lock. With one `Notify` all worker threads take the same lock, and its cache line
+/// moves between cores on every request. Each thread uses its own shard instead;
+/// [`ShardedNotify::notify_waiters`] wakes all of them.
+struct ShardedNotify {
+    shards: Box<[PaddedNotify]>,
+}
+
+#[repr(align(128))]
+#[derive(Default)]
+struct PaddedNotify(Notify);
+
+const NOTIFY_SHARDS: usize = 64;
+
+impl ShardedNotify {
+    fn new() -> Self {
+        ShardedNotify {
+            shards: (0..NOTIFY_SHARDS)
+                .map(|_| PaddedNotify::default())
+                .collect(),
+        }
+    }
+
+    /// The calling thread's shard.
+    fn local(&self) -> &Notify {
+        use std::sync::atomic::AtomicUsize;
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        thread_local! {
+            static SHARD: usize = NEXT.fetch_add(1, Ordering::Relaxed) % NOTIFY_SHARDS;
+        }
+        &self.shards[SHARD.with(|s| *s)].0
+    }
+
+    fn notify_waiters(&self) {
+        for s in self.shards.iter() {
+            s.0.notify_waiters();
+        }
+    }
+}
+
 /// The concrete type that holds the user defined HTTP proxy.
 ///
 /// Users don't need to interact with this object directly.
@@ -113,7 +156,7 @@ where
 {
     inner: SV, // TODO: name it better than inner
     client_upstream: Connector<C>,
-    shutdown: Notify,
+    shutdown: ShardedNotify,
     shutdown_flag: Arc<AtomicBool>,
     pub server_options: Option<HttpServerOptions>,
     pub h2_options: Option<H2Options>,
@@ -147,7 +190,7 @@ impl<SV> HttpProxy<SV, ()> {
         HttpProxy {
             inner,
             client_upstream: Connector::new(Some(ConnectorOptions::from_server_conf(&conf))),
-            shutdown: Notify::new(),
+            shutdown: ShardedNotify::new(),
             shutdown_flag: Arc::new(AtomicBool::new(false)),
             server_options: None,
             h2_options: None,
@@ -178,7 +221,7 @@ where
         HttpProxy {
             inner,
             client_upstream,
-            shutdown: Notify::new(),
+            shutdown: ShardedNotify::new(),
             shutdown_flag: Arc::new(AtomicBool::new(false)),
             server_options: None,
             downstream_modules: HttpModules::new(),
@@ -217,7 +260,7 @@ where
         let res = tokio::select! {
             biased; // biased select is cheaper, and we don't want to drop already buffered requests
             res = downstream_session.read_request() => { res }
-            _ = self.shutdown.notified() => {
+            _ = self.shutdown.local().notified() => {
                 // service shutting down, dropping the connection to stop more req from coming in
                 return None;
             }
@@ -1175,4 +1218,50 @@ where
     proxy.handle_init_modules();
 
     Service::new(name.to_string(), proxy)
+}
+
+#[cfg(test)]
+mod sharded_notify_tests {
+    use super::ShardedNotify;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    #[test]
+    fn same_thread_same_shard() {
+        let n = ShardedNotify::new();
+        assert!(std::ptr::eq(n.local(), n.local()));
+    }
+
+    #[test]
+    fn notify_waiters_wakes_waiters_on_every_thread() {
+        let n = Arc::new(ShardedNotify::new());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let (n, tx) = (n.clone(), tx.clone());
+                std::thread::spawn(move || {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap();
+                    rt.block_on(async {
+                        let notified = n.local().notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
+                        tx.send(()).unwrap();
+                        tokio::time::timeout(Duration::from_secs(10), notified)
+                            .await
+                            .is_ok()
+                    })
+                })
+            })
+            .collect();
+        for _ in 0..8 {
+            rx.recv().unwrap();
+        }
+        n.notify_waiters();
+        for t in threads {
+            assert!(t.join().unwrap(), "a waiter was not woken");
+        }
+    }
 }
