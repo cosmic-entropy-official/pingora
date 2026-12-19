@@ -611,6 +611,15 @@ pub struct Session {
     downstream_task_seen_upgraded: bool,
     /// Upstream write pending time. Set by proxy layer (HTTP/1.x only).
     upstream_write_pending_time: Duration,
+    /// Set (typically in [ProxyHttp::error_while_proxy()], together with marking the error
+    /// for retry) when the upstream failed after its response header was already forwarded
+    /// and the next attempt fetches the rest of the body (e.g. with a `Range` request).
+    ///
+    /// The next attempt's response header is then passed to
+    /// [ProxyHttp::upstream_resume_response_filter()] instead of the response filters and
+    /// is never sent downstream or to the cache; its body continues the response (and the
+    /// cache fill) already in progress. Cleared once a resume response is accepted.
+    pub resume_upstream_body: bool,
     /// Flag that is set when the shutdown process has begun.
     shutdown_flag: Arc<AtomicBool>,
 }
@@ -639,6 +648,7 @@ impl Session {
             upstream_body_bytes_sent: None,
             downstream_task_seen_upgraded: false,
             upstream_write_pending_time: Duration::ZERO,
+            resume_upstream_body: false,
             shutdown_flag,
         }
     }
