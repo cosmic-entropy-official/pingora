@@ -901,10 +901,12 @@ impl BodyWriter {
     }
 
     // NOTE on buffering/flush stream when writing the body
-    // Buffering writes can reduce the syscalls hence improves efficiency of the system
-    // But it hurts real time communication
-    // So we only allow buffering when the body size is known ahead, which is less likely
-    // to be real time interaction
+    // Every body write is flushed, whatever the framing. A body with a known length can
+    // still arrive slowly (a live CMAF chunk or LL-HLS part served with Content-Length),
+    // and bytes left in the stream's write buffer would wait for the next write, which
+    // may be a segment duration away. Flushing costs nothing extra in the common cases:
+    // writes larger than the buffer bypass it, and the last write of a body was always
+    // flushed.
 
     pub async fn write_body<S>(&mut self, stream: &mut S, buf: &[u8]) -> Result<Option<usize>>
     where
@@ -944,9 +946,7 @@ impl BodyWriter {
                     .await
                     .or_err(WriteError, "while writing body")?;
                 self.body_mode = BM::ContentLength(total, written + to_write);
-                if self.finished() {
-                    stream.flush().await.or_err(WriteError, "flushing body")?;
-                }
+                stream.flush().await.or_err(WriteError, "flushing body")?;
                 Ok(Some(to_write))
             }
             _ => {
@@ -1013,9 +1013,7 @@ impl BodyWriter {
                 match res {
                     Ok(()) => {
                         self.body_mode = BM::ContentLength(total, written + to_write);
-                        if self.finished() {
-                            stream.flush().await.or_err(WriteError, "flushing body")?;
-                        }
+                        stream.flush().await.or_err(WriteError, "flushing body")?;
                         Ok(Some(to_write))
                     }
                     Err(e) => Error::e_because(WriteError, "while writing body", e),
