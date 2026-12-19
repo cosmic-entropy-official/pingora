@@ -311,6 +311,11 @@ where
         // these two below can be wrapped into an internal ctx
         // use cache when upstream revalidates (or TODO: error)
         let mut serve_from_cache = proxy_cache::ServeFromCache::new();
+        if session.resume_upstream_body && session.cache.miss_body_reader().is_some() {
+            // Resuming after an upstream failure: downstream keeps reading the cache fill.
+            serve_from_cache.resume_miss_body();
+            response_state.enable_cached_response();
+        }
         let mut range_body_filter = proxy_cache::range_filter::RangeBodyFilter::new();
 
         /* duplex mode without caching
@@ -434,6 +439,16 @@ where
                         /* run filters before sending to downstream */
                         let mut filtered_tasks = Vec::with_capacity(TASK_BUFFER_SIZE);
                         for mut t in tasks {
+                            if session.resume_upstream_body {
+                                if let HttpTask::Header(resp, _) = &t {
+                                    if !resp.status.is_informational() {
+                                        self.inner.upstream_resume_response_filter(session, resp, ctx).await?;
+                                        session.resume_upstream_body = false;
+                                    }
+                                    // The response header already went downstream.
+                                    continue;
+                                }
+                            }
                             if self.revalidate_or_stale(session, &mut t, ctx).await {
                                 serve_from_cache.enable();
                                 response_state.enable_cached_response();

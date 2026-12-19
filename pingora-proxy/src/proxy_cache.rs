@@ -2315,6 +2315,12 @@ impl ServeFromCache {
         }
     }
 
+    /// Keep serving the body of a cache fill in progress (read-while-write) after the
+    /// upstream was switched mid-body: the header was already sent.
+    pub fn resume_miss_body(&mut self) {
+        *self = Self::CacheBodyMiss(false);
+    }
+
     pub fn enable_header_only(&mut self) {
         match self {
             Self::CacheBody(_) => *self = Self::Done, // TODO: make sure no body is read yet
