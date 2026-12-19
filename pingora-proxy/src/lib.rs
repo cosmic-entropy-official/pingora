@@ -441,6 +441,15 @@ pub struct Session {
     /// Upstream response body bytes received (payload only). Set by proxy layer.
     /// TODO: move this into an upstream session digest for future fields.
     upstream_body_bytes_received: usize,
+    /// Set (typically in [ProxyHttp::error_while_proxy()], together with marking the error
+    /// for retry) when the upstream failed after its response header was already forwarded
+    /// and the next attempt fetches the rest of the body (e.g. with a `Range` request).
+    ///
+    /// The next attempt's response header is then passed to
+    /// [ProxyHttp::upstream_resume_response_filter()] instead of the response filters and
+    /// is never sent downstream or to the cache; its body continues the response (and the
+    /// cache fill) already in progress. Cleared once a resume response is accepted.
+    pub resume_upstream_body: bool,
     /// Flag that is set when the shutdown process has begun.
     shutdown_flag: Arc<AtomicBool>,
 }
@@ -462,6 +471,7 @@ impl Session {
             subrequest_spawner: None, // optionally set later on
             downstream_modules_ctx: downstream_modules.build_ctx(),
             upstream_body_bytes_received: 0,
+            resume_upstream_body: false,
             shutdown_flag,
         }
     }
