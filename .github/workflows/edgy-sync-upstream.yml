@@ -1,0 +1,94 @@
+# Keeps the Edgy fork in step with cloudflare/pingora: merges upstream main into
+# main, and when upstream publishes a release, opens a pull request that moves the
+# Edgy patch stack onto it (see edgy/README.md). Conflicts open an issue instead.
+name: Sync with upstream Pingora
+
+on:
+  schedule:
+    - cron: "17 5 * * 1" # Mondays 05:17 UTC
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Upstream release tag (default: newest)"
+        required: false
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: edgy-sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'cosmic-entropy-official/pingora'
+    runs-on: ubuntu-latest
+    env:
+      # Upstream releases change .github/workflows; pushing those needs a token with
+      # the `workflow` scope (GITHUB_TOKEN never has it). Falls back to GITHUB_TOKEN.
+      GH_TOKEN: ${{ secrets.EDGY_SYNC_TOKEN || github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.EDGY_SYNC_TOKEN || github.token }}
+
+      - name: Configure git
+        run: |
+          git config user.name "edgy-sync[bot]"
+          git config user.email "edgy-sync@users.noreply.github.com"
+
+      - name: Sync
+        id: sync
+        run: |
+          set +e
+          bash edgy/sync-upstream.sh --push ${{ inputs.tag && format('--tag {0}', inputs.tag) || '' }}
+          code=$?
+          echo "exit_code=$code" >> "$GITHUB_OUTPUT"
+          if [ "$code" -eq 1 ]; then exit 1; fi
+          exit 0
+
+      - name: Check the patched crates build
+        if: steps.sync.outputs.status == 'ready'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q cmake libclang-dev libssl-dev --no-install-recommends
+          git checkout --quiet "${{ steps.sync.outputs.work_branch }}"
+          cargo check -p pingora-core -p pingora-cache -p pingora-proxy
+
+      - name: Open pull request
+        if: steps.sync.outputs.status == 'ready'
+        env:
+          TAG: ${{ steps.sync.outputs.tag }}
+          WORK: ${{ steps.sync.outputs.work_branch }}
+          DEST: ${{ steps.sync.outputs.dest_branch }}
+          CUR: ${{ steps.sync.outputs.current_branch }}
+          MODE: ${{ steps.sync.outputs.mode }}
+        run: |
+          existing=$(gh api "repos/$GITHUB_REPOSITORY/pulls?state=open&head=${GITHUB_REPOSITORY_OWNER}:${WORK}" --jq length)
+          if [ "$existing" != "0" ]; then echo "PR already open"; exit 0; fi
+          patches=$(git log --no-merges --format='- %s' "$TAG..$WORK")
+          if [ "$MODE" = merge ]; then
+            what="Merges upstream Pingora $TAG into \`$DEST\`."
+          else
+            what="Moves the Edgy patch stack from \`$CUR\` onto upstream Pingora $TAG. \`$DEST\` was created at the pristine $TAG tag, so this diff is exactly the Edgy patches."
+          fi
+          body=$(printf '%s\n\nEdgy patches on top of %s:\n%s\n\nAfter merging, point Edgy'"'"'s `[patch.crates-io]` at `%s` and bump its pingora-* versions to %s.\n\nOpened by the edgy-sync-upstream workflow.' "$what" "$TAG" "$patches" "$DEST" "$TAG")
+          gh api "repos/$GITHUB_REPOSITORY/pulls" -f title="Sync with upstream Pingora $TAG" \
+            -f head="$WORK" -f base="$DEST" -f body="$body"
+
+      - name: Report conflicts
+        if: steps.sync.outputs.status == 'conflict' || steps.sync.outputs.main_status == 'conflict'
+        env:
+          TAG: ${{ steps.sync.outputs.tag }}
+          FILES: ${{ steps.sync.outputs.conflicted_files }}
+          MAIN: ${{ steps.sync.outputs.main_status }}
+        run: |
+          title="Upstream Pingora sync needs a manual merge ($TAG)"
+          open=$(gh api "repos/$GITHUB_REPOSITORY/issues?state=open&per_page=100" --jq "[.[] | select(.title == \"$title\")] | length")
+          if [ "$open" != "0" ]; then exit 0; fi
+          body=$(printf 'The Edgy patches do not apply cleanly to upstream Pingora %s.\n\nConflicted files: %s\nMain branch merge: %s\n\nTo finish locally:\n\n    edgy/sync-upstream.sh --tag %s\n    # resolve, continue the rebase/merge, build and test\n    git push origin sync/%s\n\nthen open a pull request into edgy/v<minor>.' "$TAG" "${FILES:-none}" "$MAIN" "$TAG" "$TAG")
+          gh api "repos/$GITHUB_REPOSITORY/issues" -f title="$title" -f body="$body"
