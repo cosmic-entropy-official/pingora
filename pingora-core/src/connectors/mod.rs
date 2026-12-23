@@ -15,6 +15,7 @@
 //! Connecting to servers
 
 pub mod admission;
+mod hot_pool;
 pub mod http;
 pub mod l4;
 #[cfg(feature = "any_tls")]
@@ -36,6 +37,7 @@ pub use admission::{
     AdmissionCallback, AdmissionEvent, ConnectAdmission, DialOutcome, ServedFrom, SharedAdmission,
     TripCause, CONNECT_ADMISSION_OVERFLOW,
 };
+use hot_pool::{HotPool, Put, Sweeping};
 pub use l4::Connect as L4Connect;
 use l4::{connect as l4_connect, BindTo};
 use log::{debug, warn};
@@ -46,7 +48,7 @@ use std::collections::HashMap;
 use std::future::poll_fn;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::task::{ready, Poll};
 use std::time::{Duration, Instant};
@@ -275,10 +277,21 @@ impl IdleStream {
     }
 }
 
+/// A connection in the [`HotPool`].
+struct Released {
+    stream: Stream,
+    deadline: Option<TokioInstant>,
+}
+
 /// [TransportConnector] provides APIs to connect to servers via TCP or TLS with connection reuse
 pub struct TransportConnector {
     tls_ctx: tls::Connector,
     connection_pool: Arc<ConnectionPool<PooledStream>>,
+    /// Connections released a moment ago, not in `connection_pool` yet.
+    hot_pool: Arc<HotPool<Released>>,
+    /// Whether a peer with [connection admission](admission) was seen. Its waiters only look for
+    /// connections in `connection_pool`, so `hot_pool` is not used from then on.
+    admission_used: AtomicBool,
     offload: Option<Arc<OffloadRuntime>>,
     bind_to_v4: Vec<SocketAddr>,
     bind_to_v6: Vec<SocketAddr>,
@@ -336,6 +349,8 @@ impl TransportConnector {
         TransportConnector {
             tls_ctx,
             connection_pool,
+            hot_pool: Arc::new(HotPool::new(pool_size)),
+            admission_used: AtomicBool::new(false),
             offload,
             bind_to_v4,
             bind_to_v6,
@@ -385,7 +400,41 @@ impl TransportConnector {
     /// for that poll alone. Dropping it meanwhile passes the connection on, to a request waiting
     /// under [connection admission](admission) or back to the idle pool.
     pub async fn reused_stream<P: Peer + Send + Sync>(&self, peer: &P) -> Option<Stream> {
-        match self.connection_pool.get(&peer.reuse_hash()) {
+        let key = peer.reuse_hash();
+        while let Some(released) = self.hot_pool.get(key) {
+            if let Some(stream) = self.check_released(released, peer) {
+                return Some(stream);
+            }
+        }
+        if let Some(stream) = self.reused_idle_stream(peer, key).await {
+            return Some(stream);
+        }
+        while let Some(released) = self.hot_pool.steal(key) {
+            if let Some(stream) = self.check_released(released, peer) {
+                return Some(stream);
+            }
+        }
+        None
+    }
+
+    /// A stream taken out of the hot pool, if it is still usable for `peer`.
+    fn check_released<P: Peer + Send + Sync>(
+        &self,
+        released: Released,
+        peer: &P,
+    ) -> Option<Stream> {
+        if idle_expired(released.deadline) {
+            return None;
+        }
+        usable_for(released.stream, peer, &self.unexpected_data_conn_count)
+    }
+
+    async fn reused_idle_stream<P: Peer + Send + Sync>(
+        &self,
+        peer: &P,
+        key: u64,
+    ) -> Option<Stream> {
+        match self.connection_pool.get(&key) {
             Some(s) => {
                 debug!("find reusable stream, trying to acquire it");
                 match self.admission.take_for(s, peer, None).await {
@@ -408,7 +457,8 @@ impl TransportConnector {
     ///
     /// A zero `idle_timeout` closes the stream on release. For other timeouts, a request waiting
     /// for a connection under the same `key` (see [connection admission](admission)) gets the
-    /// [Stream] directly. If nobody waits, the stream goes into the idle pool.
+    /// [Stream] directly. If nobody waits, the stream goes into the idle pool, at once or after a
+    /// short time in a per-thread list of connections released a moment ago.
     ///
     /// If a [Stream] is dropped instead of being returned via this function. it will be closed.
     pub fn release_stream(
@@ -426,7 +476,52 @@ impl TransportConnector {
         // The caller's runtime watches the connection while it is idle.
         let runtime = pingora_runtime::current_handle();
         let deadline = idle_deadline(idle_timeout);
-        self.admission.release(&runtime, key, stream, deadline);
+        // A connection must not outlive a short timeout while it waits for a sweep.
+        if self.admission_used.load(Ordering::SeqCst)
+            || idle_timeout.is_some_and(|t| t <= 2 * hot_pool::MAX_WAIT)
+        {
+            self.admission.release(&runtime, key, stream, deadline);
+            return;
+        }
+        match self.hot_pool.put(key, Released { stream, deadline }) {
+            Put::Kept => {}
+            Put::NeedsSweep(shard) => self.spawn_sweep(&runtime, shard),
+            Put::Full(released) => {
+                self.admission
+                    .release(&runtime, key, released.stream, deadline);
+                return;
+            }
+        }
+        // A request under admission may have looked for a connection just before it was put
+        // there. It set the flag before it looked, so either it found the connection or the flag
+        // is seen here.
+        if self.admission_used.load(Ordering::SeqCst) {
+            while let Some(released) = self.hot_pool.get(key) {
+                self.admission
+                    .release(&runtime, key, released.stream, released.deadline);
+            }
+        }
+    }
+
+    /// Move the connections of a hot pool `shard` that nobody picks up to the idle pool, until
+    /// the shard is empty.
+    fn spawn_sweep(&self, runtime: &Handle, shard: usize) {
+        let mut sweeping = Sweeping::new(self.hot_pool.clone(), shard);
+        let admission = self.admission.clone();
+        let handle = runtime.clone();
+        runtime.spawn(async move {
+            loop {
+                tokio::time::sleep(hot_pool::SWEEP_PERIOD).await;
+                let Some(old) = sweeping.sweep() else {
+                    return;
+                };
+                for (key, released) in old {
+                    if !idle_expired(released.deadline) {
+                        admission.release(&handle, key, released.stream, released.deadline);
+                    }
+                }
+            }
+        });
     }
 
     /// Get a stream to the given server [Peer]
@@ -441,14 +536,17 @@ impl TransportConnector {
         &self,
         peer: &P,
     ) -> Result<(Stream, bool)> {
+        let admission = peer
+            .get_peer_options()
+            .and_then(|o| o.connect_admission.as_ref());
+        if admission.is_some() && !self.admission_used.load(Ordering::Relaxed) {
+            self.admission_used.store(true, Ordering::SeqCst);
+        }
         let reused_stream = self.reused_stream(peer).await;
         if let Some(s) = reused_stream {
             return Ok((s, true));
         }
-        match peer
-            .get_peer_options()
-            .and_then(|o| o.connect_admission.as_ref())
-        {
+        match admission {
             None => {
                 let s = self.new_stream(peer).await?;
                 Ok((s, false))
@@ -762,7 +860,7 @@ fn usable_for<P: Peer + Send + Sync>(
 fn stream_matches_peer<P: Peer>(stream: &Stream, peer: &P) -> bool {
     #[cfg(unix)]
     {
-        peer.matches_fd(stream.id())
+        peer.matches_stream(stream)
     }
     #[cfg(windows)]
     {
