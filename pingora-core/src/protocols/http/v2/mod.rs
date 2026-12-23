@@ -23,6 +23,7 @@ use bytes::Bytes;
 use h2::SendStream;
 
 pub mod client;
+mod cork;
 pub mod server;
 
 async fn reserve_and_send(
@@ -337,7 +338,9 @@ mod test {
             assert!(saw_goaway, "expected at least one GOAWAY frame");
         });
 
-        let connection = handshake(Box::new(server), None).await.unwrap();
+        let connection = server::handshake_corked(Box::new(server), None)
+            .await
+            .unwrap();
         let digest = Arc::new(Digest::default());
 
         let trigger = tokio::spawn(async move {
@@ -442,7 +445,9 @@ mod test {
             );
         });
 
-        let connection = handshake(Box::new(server), None).await.unwrap();
+        let connection = server::handshake_corked(Box::new(server), None)
+            .await
+            .unwrap();
         let digest = Arc::new(Digest::default());
 
         let trigger = tokio::spawn(async move {
@@ -506,7 +511,9 @@ mod test {
             assert!(saw_goaway, "expected GOAWAY");
         });
 
-        let connection = handshake(Box::new(server), None).await.unwrap();
+        let connection = server::handshake_corked(Box::new(server), None)
+            .await
+            .unwrap();
         let digest = Arc::new(Digest::default());
 
         let trigger = tokio::spawn(async move {
@@ -555,7 +562,9 @@ mod test {
             }
         });
 
-        let connection = handshake(Box::new(server), None).await.unwrap();
+        let connection = server::handshake_corked(Box::new(server), None)
+            .await
+            .unwrap();
         let digest = Arc::new(Digest::default());
 
         // No shutdown is signaled and no stream is opened; a short idle timeout
@@ -608,7 +617,9 @@ mod test {
             }
         });
 
-        let connection = handshake(Box::new(server), None).await.unwrap();
+        let connection = server::handshake_corked(Box::new(server), None)
+            .await
+            .unwrap();
         let digest = Arc::new(Digest::default());
         let (guard_tx, guard_rx) = oneshot::channel();
         let mut guard_tx = Some(guard_tx);
@@ -729,7 +740,9 @@ mod test {
             let _ = codec.send(headers.into()).await;
         });
 
-        let connection = handshake(Box::new(server), None).await.unwrap();
+        let connection = server::handshake_corked(Box::new(server), None)
+            .await
+            .unwrap();
         let digest = Arc::new(Digest::default());
 
         let trigger = tokio::spawn(async move {
