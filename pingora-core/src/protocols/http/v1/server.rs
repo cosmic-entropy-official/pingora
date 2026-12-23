@@ -1710,7 +1710,12 @@ impl HttpSession {
         let n_tasks = tasks.len();
         if n_tasks == 1 {
             // fallback to single operation to avoid copy
-            return self.response_duplex(tasks.pop().unwrap()).await;
+            let end = self.response_duplex(tasks.pop().unwrap()).await?;
+            // Nothing says when the body follows, so do not hold back the header any longer.
+            self.write_pending_header()
+                .await
+                .map_err(|e| e.into_down())?;
+            return Ok(end);
         }
 
         let mut end_stream = false;
@@ -1747,6 +1752,9 @@ impl HttpSession {
             }
         }
         self.write_body_buf().await.map_err(|e| e.into_down())?;
+        self.write_pending_header()
+            .await
+            .map_err(|e| e.into_down())?;
         if end_stream {
             // no-op if body wasn't initialized or is finished already
             self.finish_body().await.map_err(|e| e.into_down())?;
@@ -3050,6 +3058,24 @@ mod tests_stream {
             .unwrap();
         assert!(end);
         assert_eq!(http_stream.body_writer.body_mode, BodyMode::Complete(4));
+    }
+
+    #[tokio::test]
+    async fn duplex_vec_does_not_hold_back_a_header_without_body() {
+        let read_wire = b"GET / HTTP/1.1\r\n\r\n";
+        let wire_header = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n";
+        let mock_io = Builder::new().read(read_wire).write(wire_header).build();
+        let mut http_stream = HttpSession::new(Box::new(mock_io));
+        http_stream.read_request().await.unwrap();
+        http_stream.update_resp_headers = false;
+        let mut resp = ResponseHeader::build(StatusCode::OK, None).unwrap();
+        resp.append_header("Content-Length", "4").unwrap();
+        let end = http_stream
+            .response_duplex_vec(vec![HttpTask::Header(Box::new(resp), false)])
+            .await
+            .unwrap();
+        assert!(!end);
+        assert!(http_stream.pending_header.is_none());
     }
 
     #[tokio::test]
