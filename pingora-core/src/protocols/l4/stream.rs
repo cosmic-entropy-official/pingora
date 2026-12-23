@@ -998,6 +998,69 @@ impl AsyncRead for Stream {
     }
 }
 
+impl Stream {
+    /// Whether [`SendFile`](crate::protocols::sendfile::SendFile) works on this stream: a
+    /// real TCP or Unix socket on Linux.
+    pub fn sendfile_capable(&self) -> bool {
+        cfg!(target_os = "linux")
+            && matches!(
+                self.stream().get_ref().stream,
+                RawStream::Tcp(_) | RawStream::Unix(_)
+            )
+    }
+
+    /// Run a raw write syscall on the socket once it is writable, retrying on `WouldBlock`.
+    #[cfg(target_os = "linux")]
+    fn poll_raw_write(
+        &self,
+        cx: &mut Context<'_>,
+        mut op: impl FnMut(std::os::unix::io::RawFd) -> io::Result<usize>,
+    ) -> Poll<io::Result<usize>> {
+        macro_rules! drive {
+            ($s:expr) => {
+                loop {
+                    ready!($s.poll_write_ready(cx))?;
+                    let fd = $s.as_raw_fd();
+                    match $s.try_io(Interest::WRITABLE, || op(fd)) {
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                        r => return Poll::Ready(r),
+                    }
+                }
+            };
+        }
+        match &self.stream().get_ref().stream {
+            RawStream::Tcp(s) => drive!(s),
+            RawStream::Unix(s) => drive!(s),
+            RawStream::Virtual(_) => Poll::Ready(Err(io::ErrorKind::Unsupported.into())),
+        }
+    }
+}
+
+impl crate::protocols::sendfile::SendFile for Stream {
+    #[cfg(target_os = "linux")]
+    fn poll_sendfile(
+        &self,
+        cx: &mut Context<'_>,
+        file: std::os::unix::io::RawFd,
+        offset: u64,
+        len: usize,
+    ) -> Poll<io::Result<usize>> {
+        use crate::protocols::sendfile::sendfile_raw;
+        self.poll_raw_write(cx, |sock| sendfile_raw(sock, file, offset, len))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn poll_sendfile(
+        &self,
+        _cx: &mut Context<'_>,
+        _file: crate::protocols::sendfile::RawFd,
+        _offset: u64,
+        _len: usize,
+    ) -> Poll<io::Result<usize>> {
+        Poll::Ready(Err(io::ErrorKind::Unsupported.into()))
+    }
+}
+
 impl AsyncWrite for Stream {
     fn poll_write(
         mut self: Pin<&mut Self>,

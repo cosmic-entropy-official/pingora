@@ -1072,6 +1072,90 @@ impl HttpSession {
         self.body_reader.take_body_overread()
     }
 
+    /// Whether [`Self::write_body_sendfile()`] can send `len` bytes now: the downstream
+    /// stream supports [`SendFile`](crate::protocols::sendfile::SendFile) and the response
+    /// has a `Content-Length` body with at least `len` bytes left to write.
+    pub fn can_sendfile(&self, len: usize) -> bool {
+        self.body_writer
+            .content_length_remaining()
+            .is_some_and(|r| r >= len)
+            && crate::protocols::sendfile::as_sendfile(self.underlying_stream.as_any()).is_some()
+    }
+
+    /// Write `len` body bytes of `file`, starting at `offset`, with zero-copy `sendfile(2)`
+    /// (or `SSL_sendfile` for a kernel TLS stream that registered an adapter).
+    ///
+    /// Returns `Ok(false)` without writing anything if [`Self::can_sendfile()`] is false;
+    /// the caller then writes the body with [`Self::write_body()`]. A response header that is
+    /// still buffered is sent first.
+    pub async fn write_body_sendfile(
+        &mut self,
+        file: &std::fs::File,
+        offset: u64,
+        len: usize,
+    ) -> Result<bool> {
+        if !self.can_sendfile(len) {
+            return Ok(false);
+        }
+        let deadline = self.write_timeout(len);
+        let fut = self.do_write_body_sendfile(file, offset, len);
+        match deadline {
+            Some(t) => match timeout(t, fut).await {
+                Ok(res) => res,
+                Err(_) => Error::e_explain(WriteTimedout, format!("sendfile body, timeout: {t:?}")),
+            },
+            None => fut.await,
+        }
+    }
+
+    #[cfg(unix)]
+    async fn do_write_body_sendfile(
+        &mut self,
+        file: &std::fs::File,
+        offset: u64,
+        len: usize,
+    ) -> Result<bool> {
+        use std::future::poll_fn;
+        use std::os::unix::io::AsRawFd;
+
+        // sendfile writes to the socket directly: nothing may remain in the write buffer.
+        self.underlying_stream
+            .flush()
+            .await
+            .or_err(WriteError, "flushing before sendfile")?;
+
+        let sf = crate::protocols::sendfile::as_sendfile(self.underlying_stream.as_any())
+            .expect("checked by can_sendfile");
+        let fd = file.as_raw_fd();
+        let mut sent = 0usize;
+        while sent < len {
+            let n = poll_fn(|cx| sf.poll_sendfile(cx, fd, offset + sent as u64, len - sent))
+                .await
+                .or_err(WriteError, "sendfile body")?;
+            if n == 0 {
+                // The file is shorter than expected or the peer is gone.
+                return Error::e_explain(
+                    WriteError,
+                    format!("sendfile stopped after {sent} of {len} bytes"),
+                );
+            }
+            sent += n;
+        }
+        self.body_writer.record_written_externally(len);
+        self.body_bytes_sent += len;
+        Ok(true)
+    }
+
+    #[cfg(not(unix))]
+    async fn do_write_body_sendfile(
+        &mut self,
+        _file: &std::fs::File,
+        _offset: u64,
+        _len: usize,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
     async fn do_write_body_buf(&mut self) -> Result<Option<usize>> {
         // Don't flush empty chunks, they are considered end of body for chunks
         if self.body_write_buf.is_empty() {
@@ -4961,5 +5045,96 @@ mod test_downstream_gone {
             body.extend_from_slice(&s.read_body_bytes().await.unwrap().unwrap());
         }
         assert_eq!(body, b"ABCD");
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod test_sendfile {
+    use super::*;
+    use crate::protocols::l4::stream::Stream as L4Stream;
+    use std::io::Write as _;
+    use tokio::io::AsyncReadExt;
+    use tokio::net::{TcpListener, TcpStream};
+
+    fn body_file(data: &[u8]) -> std::fs::File {
+        let path = std::env::temp_dir().join(format!(
+            "pingora-v1-sendfile-{}-{}",
+            std::process::id(),
+            data.len()
+        ));
+        let mut f = std::fs::File::options()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        std::fs::remove_file(&path).unwrap();
+        f.write_all(data).unwrap();
+        f
+    }
+
+    async fn pair() -> (HttpSession, TcpStream) {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(l.local_addr().unwrap()).await.unwrap();
+        let (server, _) = l.accept().await.unwrap();
+        let stream: Stream = Box::new(L4Stream::from(server));
+        (HttpSession::new(stream), client)
+    }
+
+    async fn request(session: &mut HttpSession, client: &mut TcpStream) {
+        use tokio::io::AsyncWriteExt;
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        session.read_request().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sendfile_body_after_buffered_header() {
+        let data: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+        let file = body_file(&data);
+        let (mut session, mut client) = pair().await;
+        request(&mut session, &mut client).await;
+
+        let mut resp = ResponseHeader::build(200, None).unwrap();
+        resp.insert_header("content-length", (data.len() - 10).to_string())
+            .unwrap();
+        session.write_response_header(Box::new(resp)).await.unwrap();
+        assert!(session.can_sendfile(data.len() - 10));
+        assert!(!session.can_sendfile(data.len()));
+        let reader = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let mut chunk = vec![0u8; 65536];
+            loop {
+                let n = client.read(&mut chunk).await.unwrap();
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    if buf.len() >= i + 4 + 299_990 {
+                        return buf.split_off(i + 4);
+                    }
+                }
+            }
+        });
+        assert!(session
+            .write_body_sendfile(&file, 10, data.len() - 10)
+            .await
+            .unwrap());
+        session.finish_body().await.unwrap();
+        assert!(session.body_bytes_sent() >= data.len() - 10);
+        let got = reader.await.unwrap();
+        assert_eq!(got, &data[10..]);
+    }
+
+    #[tokio::test]
+    async fn chunked_responses_do_not_sendfile() {
+        let file = body_file(b"abc");
+        let (mut session, mut client) = pair().await;
+        request(&mut session, &mut client).await;
+        let resp = ResponseHeader::build(200, None).unwrap();
+        session.write_response_header(Box::new(resp)).await.unwrap();
+        assert!(!session.can_sendfile(3));
+        assert!(!session.write_body_sendfile(&file, 0, 3).await.unwrap());
     }
 }

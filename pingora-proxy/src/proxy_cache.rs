@@ -339,6 +339,49 @@ where
         }
     }
 
+    /// Send the rest of a cache hit's body with `sendfile(2)` if the storage offers it as a
+    /// file region and nothing needs to see the body bytes. `Ok(false)`: nothing was
+    /// written, read the body as usual.
+    async fn cache_hit_sendfile(
+        &self,
+        session: &mut Session<DS>,
+        ctx: &mut <SV as ProxyHttp<DS>>::CTX,
+    ) -> Result<bool>
+    where
+        SV: ProxyHttp<DS> + Send + Sync,
+        <SV as ProxyHttp<DS>>::CTX: Send + Sync,
+    {
+        let Some(len) = session.cache.hit_handler().file_region().map(|r| r.len) else {
+            return Ok(false);
+        };
+        if len == 0 || !session.as_mut().can_sendfile(len) {
+            return Ok(false);
+        }
+        if session
+            .downstream_modules_ctx
+            .get::<pingora_core::modules::http::compression::ResponseCompression>()
+            .is_some_and(|c| c.is_enabled())
+        {
+            return Ok(false);
+        }
+        if !self.inner.cache_hit_sendfile_filter(session, len, ctx) {
+            return Ok(false);
+        }
+        // Split borrows: the region borrows the hit handler inside `session.cache` while
+        // the write goes through `session.downstream_session`.
+        let Session {
+            cache,
+            downstream_session,
+            ..
+        } = session;
+        let Some(region) = cache.hit_handler().file_region() else {
+            return Ok(false);
+        };
+        downstream_session
+            .write_body_sendfile(region.file, region.offset, region.len)
+            .await
+    }
+
     pub(crate) async fn proxy_cache_hit(
         &self,
         session: &mut Session<DS>,
@@ -475,6 +518,24 @@ where
                 RangeType::Invalid => unreachable!(),
                 RangeType::None => None,
             };
+            if maybe_range_filter.is_none() {
+                match self.cache_hit_sendfile(session, ctx).await {
+                    Ok(true) => {
+                        if let Err(e) = session.cache.finish_hit_handler().await {
+                            warn!("Error during finish_hit_handler: {}", e);
+                        }
+                        return match session.as_mut().finish_body().await {
+                            Ok(_) => {
+                                debug!("finished sending cached body to downstream (sendfile)");
+                                CacheHitOutcome::served()
+                            }
+                            Err(e) => CacheHitOutcome::failed(e),
+                        };
+                    }
+                    Ok(false) => { /* fall back to read_body() below */ }
+                    Err(e) => return CacheHitOutcome::failed(e.into_down()),
+                }
+            }
             // A hit never reads the request body. Waiting on an HTTP/2 stream reads nothing, so
             // that client is watched from the start. Any other idle read takes a byte, which
             // belongs to the request body until it is complete, so that client is watched only

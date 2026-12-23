@@ -1354,6 +1354,27 @@ impl BodyWriter {
         }
     }
 
+    /// Bytes still owed under a `Content-Length` body, `None` for other body modes.
+    pub fn content_length_remaining(&self) -> Option<usize> {
+        match self.body_mode {
+            BM::ContentLength(total, written) => Some(total.saturating_sub(written)),
+            _ => None,
+        }
+    }
+
+    /// Account for `n` bytes of a `Content-Length` body that the caller wrote to the
+    /// stream directly (e.g. with `sendfile(2)`). Returns `false`, changing nothing, in any
+    /// other body mode or if `n` exceeds what is left.
+    pub fn record_written_externally(&mut self, n: usize) -> bool {
+        match self.body_mode {
+            BM::ContentLength(total, written) if written + n <= total => {
+                self.body_mode = BM::ContentLength(total, written + n);
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub fn finished(&self) -> bool {
         match self.body_mode {
             BM::Complete(_) => true,
