@@ -469,6 +469,11 @@ impl<W> LazyBufWriter<W> {
         self.inner
     }
 
+    #[cfg(test)]
+    fn buffer(&self) -> &[u8] {
+        &self.buf[self.written..]
+    }
+
     /// Append to the buffer, which never holds more than `capacity`.
     fn push(&mut self, data: &[u8]) {
         if self.buf.capacity() == 0 && self.capacity <= Self::KEEP {
