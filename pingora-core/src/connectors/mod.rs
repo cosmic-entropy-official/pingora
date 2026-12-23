@@ -1320,6 +1320,33 @@ mod tests {
         assert!(connector.connection_pool.get(&key).is_none());
     }
 
+    /// The server bound another path than the one we connect to, as with a bind mount.
+    #[tokio::test(flavor = "multi_thread")]
+    #[cfg(unix)]
+    async fn test_reuse_uds_under_another_path() {
+        let socket_path = test_utils::unique_uds_path("reuse_other_path");
+        let link = format!("{socket_path}.link");
+        let (ready_rx, shutdown_tx, server_handle) =
+            test_utils::spawn_mock_uds_server(socket_path.clone(), b"it works!");
+        ready_rx.await.unwrap();
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&socket_path, &link).unwrap();
+
+        let connector = TransportConnector::new(None);
+        let peer = BasicPeer::new_uds(&link).unwrap();
+        let mut stream = connector.new_stream(&peer).await.unwrap();
+        let mut buf = [0; 9];
+        stream.read_exact(&mut buf).await.unwrap();
+        connector.release_stream(stream, peer.reuse_hash(), None);
+        let (stream, reused) = connector.get_stream(&peer).await.unwrap();
+        assert!(reused);
+
+        drop(stream);
+        std::fs::remove_file(&link).unwrap();
+        let _ = shutdown_tx.send(());
+        server_handle.await.unwrap();
+    }
+
     // 192.0.2.1 is TEST-NET-1 (RFC 5737) — SYN packets are silently
     // dropped on Linux, producing ConnectTimedout. On macOS the kernel
     // may instead return ENETUNREACH (ConnectNoRoute).

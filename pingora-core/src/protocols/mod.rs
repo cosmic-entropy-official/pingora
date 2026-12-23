@@ -410,26 +410,18 @@ impl ConnSockReusable for SocketAddr {
 
 #[cfg(unix)]
 impl ConnFdReusable for Path {
+    /// Only checks that `fd` is a connected Unix socket. The path is not compared: the
+    /// kernel reports the one that the server bound, which differs from the one we connect
+    /// to when the socket is reached through a symlink, a bind mount (containers) or a
+    /// chroot. The pool key already ties the connection to the path of the peer.
     fn check_fd_match<V: AsRawFd>(&self, fd: V) -> bool {
-        let fd = fd.as_raw_fd();
-        match getpeername::<UnixAddr>(fd) {
-            Ok(peer) => match UnixAddr::new(self) {
-                Ok(addr) => {
-                    if addr == peer {
-                        debug!("Unix FD to: {peer} is reusable");
-                        true
-                    } else {
-                        error!("Crit: unix FD mismatch: fd: {fd:?}, peer: {peer}, addr: {addr}",);
-                        false
-                    }
-                }
-                Err(e) => {
-                    error!("Bad addr: {self:?}, error: {e:?}");
-                    false
-                }
-            },
+        match getpeername::<UnixAddr>(fd.as_raw_fd()) {
+            Ok(peer) => {
+                debug!("Unix FD to: {peer} is reusable for {self:?}");
+                true
+            }
             Err(e) => {
-                error!("Idle unix connection is broken: {e:?}");
+                debug!("Idle unix connection is broken: {e:?}");
                 false
             }
         }
