@@ -464,6 +464,8 @@ impl ReadBuffer {
 #[derive(Debug)]
 struct BufferedStream {
     writer: BufWriter<RawStreamWrapper>,
+    #[cfg(target_os = "linux")]
+    write_capacity: usize,
     read_capacity: usize,
     read_buf: ReadBuffer,
     read_pos: usize,
@@ -473,6 +475,8 @@ impl BufferedStream {
     fn with_capacity(read: usize, write: usize, stream: RawStreamWrapper) -> Self {
         Self {
             writer: BufWriter::with_capacity(write, stream),
+            #[cfg(target_os = "linux")]
+            write_capacity: write,
             read_capacity: read,
             read_buf: ReadBuffer::default(),
             read_pos: 0,
@@ -493,6 +497,12 @@ impl BufferedStream {
 
     fn get_mut(&mut self) -> &mut RawStreamWrapper {
         self.writer_mut().get_mut()
+    }
+
+    /// Whether neither buffer holds data.
+    #[cfg(target_os = "linux")]
+    fn is_empty(&self) -> bool {
+        self.read_pos == self.read_buf.storage.len() && self.writer.buffer().is_empty()
     }
 
     /// Return the raw stream. Anything left in either buffer is lost.
@@ -703,6 +713,46 @@ impl Stream {
         }
     }
 
+    /// Take the TCP socket out of the stream and away from the runtime, to do I/O on it by other
+    /// means. [`DetachedStream::attach`] makes it a stream again.
+    ///
+    /// The stream is returned as it was if it is not TCP, holds buffered data or records receive
+    /// timestamps. `Err(None)` means that the runtime failed to let go of the socket, which is
+    /// closed then.
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::result_large_err)]
+    pub fn detach(mut self) -> std::result::Result<DetachedStream, Option<Self>> {
+        let Some(buffered) = self.stream.take() else {
+            return Err(Some(self));
+        };
+        let raw = buffered.get_ref();
+        if !buffered.is_empty()
+            || !self.rewind_read_buf.is_empty()
+            || raw.enable_rx_ts
+            || !matches!(raw.stream, RawStream::Tcp(_))
+        {
+            self.stream = Some(buffered);
+            return Err(Some(self));
+        }
+        let read_capacity = buffered.read_capacity;
+        let write_capacity = buffered.write_capacity;
+        let RawStream::Tcp(tcp) = buffered.into_inner().stream else {
+            unreachable!("checked above");
+        };
+        match tcp.into_std() {
+            Ok(socket) => Ok(DetachedStream {
+                socket,
+                read_capacity,
+                write_capacity,
+                rest: self,
+            }),
+            Err(e) => {
+                debug!("failed to take the socket from the runtime: {e}");
+                Err(None)
+            }
+        }
+    }
+
     /// Set the read and write buffer sizes
     /// It is only set later because of the malloc overhead in critical accept() path
     pub(crate) fn set_buffer(&mut self, buffer: L4BufferSettings) {
@@ -718,6 +768,38 @@ impl Stream {
             )
         });
         let _ = mem::replace(&mut self.stream, stream);
+    }
+}
+
+/// A TCP connection outside of the runtime, made by [`Stream::detach`].
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+pub struct DetachedStream {
+    /// The socket, in non-blocking mode.
+    socket: std::net::TcpStream,
+    read_capacity: usize,
+    write_capacity: usize,
+    /// Everything but the socket.
+    rest: Stream,
+}
+
+#[cfg(target_os = "linux")]
+impl DetachedStream {
+    /// The socket, in non-blocking mode.
+    pub fn socket(&self) -> &std::net::TcpStream {
+        &self.socket
+    }
+
+    /// Give the socket back to the runtime.
+    pub fn attach(self) -> io::Result<Stream> {
+        let raw = RawStream::Tcp(TcpStream::from_std(self.socket)?);
+        let mut stream = self.rest;
+        stream.stream = Some(BufferedStream::with_capacity(
+            self.read_capacity,
+            self.write_capacity,
+            RawStreamWrapper::new(raw),
+        ));
+        Ok(stream)
     }
 }
 
@@ -939,8 +1021,12 @@ impl Drop for Stream {
         if let Some(t) = self.tracer.as_ref() {
             t.0.on_disconnected();
         }
+        let Some(stream) = self.stream.as_ref() else {
+            // the socket was taken by `detach`
+            return;
+        };
         /* use nodelay/local_addr function to detect socket status */
-        let ret = match &self.stream().get_ref().stream {
+        let ret = match &stream.get_ref().stream {
             RawStream::Tcp(s) => s.nodelay().err(),
             #[cfg(unix)]
             RawStream::Unix(s) => s.local_addr().err(),
@@ -1384,6 +1470,38 @@ mod tests {
     use tokio::io::AsyncWriteExt;
     use tokio::net::TcpListener;
     use tokio::sync::Notify;
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn detached_stream_keeps_its_buffers() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (client, server) = tokio::join!(
+            TcpStream::connect(listener.local_addr().unwrap()),
+            listener.accept()
+        );
+        let mut client = client.unwrap();
+        let mut stream: Stream = server.unwrap().0.into();
+        stream.set_buffer(L4BufferSettings::default().read(4096).write(1000));
+
+        client.write_all(b"ab").await.unwrap();
+        assert_eq!(stream.read_u8().await.unwrap(), b'a');
+        // "b" is in the read buffer
+        let mut stream = stream.detach().unwrap_err().unwrap();
+        assert_eq!(stream.read_u8().await.unwrap(), b'b');
+
+        let detached = stream.detach().unwrap();
+        client.write_all(b"c").await.unwrap();
+        let mut stream = detached.attach().unwrap();
+        assert_eq!(stream.stream().read_capacity, 4096);
+        assert_eq!(stream.stream().write_capacity, 1000);
+        assert_eq!(stream.read_u8().await.unwrap(), b'c');
+
+        stream.write_all(b"d").await.unwrap();
+        // "d" is in the write buffer
+        let mut stream = stream.detach().unwrap_err().unwrap();
+        stream.flush().await.unwrap();
+        assert_eq!(client.read_u8().await.unwrap(), b'd');
+    }
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
