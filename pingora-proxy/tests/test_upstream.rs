@@ -5463,6 +5463,9 @@ mod test_cache {
         assert_eq!(headers["x-cache-status"], "no-cache");
         assert_eq!(res.text().await.unwrap(), "hello world");
 
+        // the origin's x-epoch has a resolution of 1 ms
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
         // predicted uncacheable (note upstream endpoint doesn't support range)
         let res = send_max_file_size_req(url, 1, Some((1, 4))).await;
         assert_eq!(res.status(), StatusCode::OK);
