@@ -749,6 +749,16 @@ where
     upstream_write_pending_time: Duration,
     /// Set from [`ProxyHttp::should_handle_downstream_abandonment`] after `early_request_filter`.
     handles_downstream_abandonment: bool,
+    /// Set (typically in [ProxyHttp::error_while_proxy()], together with marking the error
+    /// for retry) when the upstream failed after its response header was already forwarded
+    /// and the next attempt fetches the rest of the body (e.g. with a `Range` request).
+    /// Check `response_written()` first: without a header downstream, a plain retry is right.
+    ///
+    /// The next attempt's response header is then passed to
+    /// [ProxyHttp::upstream_resume_response_filter()] instead of the response filters and
+    /// is never sent downstream or to the cache; its body continues the response (and the
+    /// cache fill) already in progress. Cleared once a resume response is accepted.
+    pub resume_upstream_body: bool,
     /// Flag that is set when the shutdown process has begun.
     shutdown_flag: Arc<AtomicBool>,
     /// Request body buffered early (before upstream connection) for auth/routing decisions.
@@ -791,6 +801,7 @@ where
             downstream_task_seen_upgraded: false,
             upstream_write_pending_time: Duration::ZERO,
             handles_downstream_abandonment: false,
+            resume_upstream_body: false,
             shutdown_flag,
             #[cfg(feature = "early_body_buffer")]
             buffered_request_body: None,
@@ -3849,6 +3860,222 @@ mod tests {
             NoCacheReason::StorageError,
             "only a cancelled fill changes the reason"
         );
+    }
+
+    /// [`Session::resume_upstream_body`]: the rest of a body comes from a second upstream.
+    mod resume_upstream_body {
+        use super::*;
+        use pingora_cache::{CacheKey, CacheMeta, MemCache, RespCacheable, Storage};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, UnixStream};
+
+        static CACHE: Lazy<MemCache> = Lazy::new(MemCache::new);
+
+        struct ResumeProxy {
+            peers: [HttpPeer; 2],
+            caching: bool,
+            accept_resume: bool,
+        }
+
+        #[async_trait]
+        impl ProxyHttp for ResumeProxy {
+            /// The number of attempts.
+            type CTX = usize;
+
+            fn new_ctx(&self) -> usize {
+                0
+            }
+
+            async fn upstream_peer(
+                &self,
+                _session: &mut Session,
+                attempts: &mut usize,
+            ) -> Result<Box<HttpPeer>> {
+                *attempts += 1;
+                Ok(Box::new(self.peers[*attempts - 1].clone()))
+            }
+
+            fn request_cache_filter(&self, session: &mut Session, _ctx: &mut usize) -> Result<()> {
+                if self.caching {
+                    session.cache.enable(&*CACHE, None, None, None, None);
+                }
+                Ok(())
+            }
+
+            fn cache_key_callback(&self, _session: &Session, _ctx: &mut usize) -> Result<CacheKey> {
+                Ok(CacheKey::new("/resume", ""))
+            }
+
+            fn response_cache_filter(
+                &self,
+                _session: &Session,
+                resp: &ResponseHeader,
+                _ctx: &mut usize,
+            ) -> Result<RespCacheable> {
+                let now = std::time::SystemTime::now();
+                Ok(RespCacheable::Cacheable(CacheMeta::new(
+                    now + Duration::from_secs(60),
+                    now,
+                    0,
+                    0,
+                    resp.clone(),
+                )))
+            }
+
+            async fn upstream_request_filter(
+                &self,
+                session: &mut Session,
+                request: &mut RequestHeader,
+                _ctx: &mut usize,
+            ) -> Result<()> {
+                if session.resume_upstream_body {
+                    request.insert_header("range", "bytes=5-")?;
+                }
+                Ok(())
+            }
+
+            fn error_while_proxy(
+                &self,
+                _peer: &HttpPeer,
+                session: &mut Session,
+                mut e: Box<Error>,
+                attempts: &mut usize,
+                _client_reused: bool,
+            ) -> Box<Error> {
+                let resume = *attempts == 1 && session.response_written().is_some();
+                session.resume_upstream_body = resume;
+                e.set_retry(resume);
+                e
+            }
+
+            async fn upstream_resume_response_filter(
+                &self,
+                _session: &mut Session,
+                resp: &ResponseHeader,
+                _ctx: &mut usize,
+            ) -> Result<()> {
+                assert_eq!(resp.status, 206);
+                if self.accept_resume {
+                    Ok(())
+                } else {
+                    Error::e_explain(InternalError, "refused")
+                }
+            }
+        }
+
+        /// An upstream that answers one request and closes on `close`. Returns the request it got.
+        async fn upstream(
+            response: &'static [u8],
+            close: Arc<Notify>,
+        ) -> (HttpPeer, tokio::task::JoinHandle<String>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let peer = HttpPeer::new(listener.local_addr().unwrap(), false, String::new()).unwrap();
+            let request = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(stream.read_u8().await.unwrap());
+                }
+                stream.write_all(response).await.unwrap();
+                close.notified().await;
+                String::from_utf8(request).unwrap().to_ascii_lowercase()
+            });
+            (peer, request)
+        }
+
+        /// The response the client gets and the request the second upstream got.
+        async fn run(caching: bool, accept_resume: bool) -> (String, String) {
+            let close_first = Arc::new(Notify::new());
+            let close_second = Arc::new(Notify::new());
+            close_second.notify_one();
+            let (first, _) = upstream(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nX-From: first\r\n\r\nhello",
+                close_first.clone(),
+            )
+            .await;
+            let (second, second_request) = upstream(
+                b"HTTP/1.1 206 Partial Content\r\nContent-Length: 5\r\n\
+                Content-Range: bytes 5-9/10\r\n\r\nworld",
+                close_second,
+            )
+            .await;
+            let proxy = Arc::new(HttpProxy::new(
+                ResumeProxy {
+                    peers: [first, second],
+                    caching,
+                    accept_resume,
+                },
+                Arc::new(ServerConf {
+                    max_retries: 3,
+                    ..ServerConf::default()
+                }),
+            ));
+            let (server, mut client) = UnixStream::pair().unwrap();
+            client
+                .write_all(b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            let mut session = Session::new_h1(Box::new(L4Stream::from(server)));
+            session.read_request().await.unwrap();
+            let ctx = proxy.inner.new_ctx();
+            let mut response = Vec::new();
+            time::timeout(Duration::from_secs(5), async {
+                tokio::join!(
+                    async { drop(proxy.process_request(session, ctx).await) },
+                    async {
+                        // The first upstream breaks off once the client has the response header.
+                        response.push(client.read_u8().await.unwrap());
+                        close_first.notify_one();
+                        client.read_to_end(&mut response).await.unwrap()
+                    }
+                )
+            })
+            .await
+            .expect("the request ends");
+            (
+                String::from_utf8(response).unwrap(),
+                second_request.await.unwrap(),
+            )
+        }
+
+        fn check_resumed(response: &str, second_request: &str) {
+            assert!(second_request.contains("range: bytes=5-\r\n"));
+            // The header of the first upstream, once, and both parts of the body.
+            assert_eq!(response.matches("HTTP/1.1 ").count(), 1, "{response}");
+            assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+            assert!(response.contains("X-From: first\r\n"), "{response}");
+            assert!(response.ends_with("\r\n\r\nhelloworld"), "{response}");
+        }
+
+        #[tokio::test]
+        async fn continues_the_response() {
+            let (response, second_request) = run(false, true).await;
+            check_resumed(&response, &second_request);
+        }
+
+        #[tokio::test]
+        async fn continues_the_cache_fill() {
+            let (response, second_request) = run(true, true).await;
+            check_resumed(&response, &second_request);
+            let trace = pingora_cache::trace::Span::inactive().handle();
+            let (meta, mut hit) = CACHE
+                .lookup(&CacheKey::new("/resume", ""), &trace)
+                .await
+                .unwrap()
+                .expect("the response was not cached");
+            assert_eq!(meta.response_header().status, 200);
+            let mut body = Vec::new();
+            while let Some(b) = hit.read_body().await.unwrap() {
+                body.extend_from_slice(&b);
+            }
+            assert_eq!(body, b"helloworld");
+        }
+
+        #[tokio::test]
+        async fn a_refused_resume_ends_the_response() {
+            let (response, _) = run(false, false).await;
+            assert!(response.ends_with("\r\n\r\nhello"), "{response}");
+        }
     }
 
     /// The pattern in `docs/user_guide/failover.md`: `upstream_peer` stops the retries when the

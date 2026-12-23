@@ -576,6 +576,29 @@ where
         Ok(())
     }
 
+    /// Decide whether the response to a resumed request continues the body already being
+    /// forwarded (see [Session::resume_upstream_body]).
+    ///
+    /// Called instead of [Self::upstream_response_filter()] and the other response filters
+    /// for the first non-1xx response header of the attempt that follows a failure with
+    /// [Session::resume_upstream_body] set. Return `Ok(())` to discard this header and append
+    /// its body to the downstream response (and cache fill) in progress; an error aborts the
+    /// request. The default refuses every resume.
+    async fn upstream_resume_response_filter(
+        &self,
+        _session: &mut Session<DS>,
+        _upstream_response: &ResponseHeader,
+        _ctx: &mut Self::CTX,
+    ) -> Result<()>
+    where
+        Self::CTX: Send + Sync,
+    {
+        Error::e_explain(
+            pingora_error::ErrorType::InternalError,
+            "resuming an upstream response body is not supported",
+        )
+    }
+
     /// Modify the response header from the upstream
     ///
     /// The modification is before caching, so any change here will be stored in the cache if enabled.
