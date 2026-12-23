@@ -53,6 +53,8 @@ impl ReusableHttpStream {
 }
 
 /// HTTP server session object for both HTTP/1.x and HTTP/2
+// One Session per request, so boxing SessionV1 would only add an allocation.
+#[allow(clippy::large_enum_variant)]
 pub enum Session {
     H1(SessionV1),
     H2(SessionV2),
