@@ -245,6 +245,16 @@ pub trait HttpServerApp {
         None
     }
 
+    /// Called for each HTTP/2 request on the task that drives its connection, before a task
+    /// is spawned to run [`Self::process_new_http`].
+    ///
+    /// An application that can answer without waiting for anything does so here, which saves
+    /// the task and lets responses to requests that arrived together leave together. It
+    /// returns `None` then, and `session` for every other request.
+    fn process_h2_inline(&self, session: server::HttpSession) -> Option<server::HttpSession> {
+        Some(session)
+    }
+
     async fn http_cleanup(&self) {}
 
     #[doc(hidden)]
@@ -307,7 +317,7 @@ where
             });
 
             let h2_options = self.h2_options();
-            let h2_conn = match server::handshake(stream, h2_options).await {
+            let h2_conn = match server::handshake_corked(stream, h2_options).await {
                 Err(e) => {
                     error!("H2 handshake error {e}");
                     return None;
@@ -327,6 +337,10 @@ where
                 shutdown.clone(),
                 h2_idle_timeout,
                 |h2_stream, guard| {
+                    // Answered without a task of its own?
+                    let Some(h2_stream) = app.process_h2_inline(h2_stream) else {
+                        return;
+                    };
                     let app = app.clone();
                     let shutdown = shutdown_for_session.clone();
                     pingora_runtime::current_handle().spawn(async move {

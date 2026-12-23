@@ -41,6 +41,9 @@ pub use rustls::{
 /// rustls 0.23+ requires an explicit provider. This function installs `ring`
 /// as the process-level default. Safe to call multiple times — subsequent
 /// calls are no-ops.
+// rustls deprecates `ring` because it has no post-quantum key exchange. Upstream moves to
+// aws-lc-rs (34bda86); until this branch does too, the provider stays the same.
+#[allow(deprecated)]
 pub fn install_default_crypto_provider() {
     let _ = CryptoProvider::install_default(rustls::crypto::ring::default_provider());
 }
