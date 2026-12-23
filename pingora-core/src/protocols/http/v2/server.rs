@@ -626,9 +626,19 @@ impl HttpSession {
             return Ok(());
         }
 
+        if header.status == StatusCode::EARLY_HINTS && self.response_written.is_none() {
+            // 103 Early Hints go out as interim HEADERS frames (RFC 9113 8.1), before the
+            // final response, so browsers can start preloading.
+            let resp = Response::from_parts(header.as_owned_parts(), ());
+            return self.send_response.send_informational(resp).or_err(
+                ErrorType::WriteError,
+                "while writing h2 informational response to downstream",
+            );
+        }
+
         if header.status.is_informational() {
-            // ignore informational response 1xx header because send_response() can only be called once
-            // https://github.com/hyperium/h2/issues/167
+            // ignore other informational 1xx headers (100 Continue is h2's business, 101 does
+            // not exist in h2)
             debug!("ignoring informational headers");
             return Ok(());
         }
@@ -1166,6 +1176,69 @@ mod test {
             "/test",
             &["host.example", "host.example"]
         )));
+    }
+
+    #[tokio::test]
+    async fn test_early_hints_sent_before_response() {
+        let (client, server) = duplex(65536);
+
+        let client = tokio::spawn(async move {
+            let (h2, connection) = h2::client::handshake(client).await.unwrap();
+            tokio::spawn(async move {
+                let _ = connection.await;
+            });
+            let mut h2 = h2.ready().await.unwrap();
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri("https://example.com/")
+                .body(())
+                .unwrap();
+            let (mut response, _) = h2.send_request(req, true).unwrap();
+            let hints = std::future::poll_fn(|cx| response.poll_informational(cx))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(hints.status(), StatusCode::EARLY_HINTS);
+            assert_eq!(hints.headers()["link"], "</a.css>; rel=preload; as=style");
+            assert_eq!(response.await.unwrap().status(), StatusCode::NO_CONTENT);
+        });
+
+        let mut connection = handshake(Box::new(server), None).await.unwrap();
+        let digest = Arc::new(Digest::default());
+        let Some(H2Accept::Session(mut session)) =
+            HttpSession::from_h2_conn(&mut connection, digest.clone())
+                .await
+                .unwrap()
+        else {
+            panic!("request did not reach the application");
+        };
+        let mut hints = ResponseHeader::build(StatusCode::EARLY_HINTS, None).unwrap();
+        hints
+            .insert_header("link", "</a.css>; rel=preload; as=style")
+            .unwrap();
+        session
+            .write_response_header(Box::new(hints), false)
+            .unwrap();
+        // other 1xx are still dropped
+        let cont = ResponseHeader::build(StatusCode::CONTINUE, None).unwrap();
+        session
+            .write_response_header(Box::new(cont), false)
+            .unwrap();
+        session
+            .write_response_header(
+                Box::new(ResponseHeader::build(StatusCode::NO_CONTENT, Some(0)).unwrap()),
+                true,
+            )
+            .unwrap();
+        // keep driving the connection until the client is done
+        let (_, client) = tokio::join!(
+            timeout(
+                Duration::from_secs(2),
+                HttpSession::from_h2_conn(&mut connection, digest)
+            ),
+            client
+        );
+        client.unwrap();
     }
 
     #[tokio::test]
