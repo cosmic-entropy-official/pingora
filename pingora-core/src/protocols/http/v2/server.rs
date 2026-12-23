@@ -29,7 +29,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::ready;
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::Notify;
+
+use super::cork::{cork, Corked, Uncork};
 
 use crate::protocols::http::authority::{
     has_ambiguous_port_suffix, raw_target_authority, validate_request_authority_fields,
@@ -79,6 +82,13 @@ pub fn default_h2_options() -> H2Options {
 /// When `options` is [`None`], bounded defaults from [`default_h2_options`] are
 /// used. See [`H2Options`] for more details.
 pub async fn handshake(io: Stream, options: Option<H2Options>) -> Result<H2Connection<Stream>> {
+    handshake_on(io, options).await
+}
+
+async fn handshake_on<S>(io: S, options: Option<H2Options>) -> Result<H2Connection<S>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let options = options.unwrap_or_else(default_h2_options);
     let res = options.handshake(io).await;
 
@@ -93,6 +103,22 @@ pub async fn handshake(io: Stream, options: Option<H2Options>) -> Result<H2Conne
             e,
         ),
     }
+}
+
+/// A downstream connection whose writes are collected per poll (see [`super::cork`]).
+pub(crate) struct CorkedConnection {
+    conn: H2Connection<Corked<Stream>>,
+    uncork: Uncork<Stream>,
+}
+
+/// [`handshake`] for [`accept_downstream_sessions`].
+pub(crate) async fn handshake_corked(
+    io: Stream,
+    options: Option<H2Options>,
+) -> Result<CorkedConnection> {
+    let (io, uncork) = cork(io);
+    let conn = uncork.flush_when_idle(handshake_on(io, options)).await?;
+    Ok(CorkedConnection { conn, uncork })
 }
 
 /// Drive a server-side HTTP/2 connection's accept loop, dispatching each new
@@ -131,7 +157,7 @@ pub async fn handshake(io: Stream, options: Option<H2Options>) -> Result<H2Conne
 // TODO: add a per-connection drain timeout to bound how long a single
 // misbehaving client can keep this task alive after GOAWAY.
 pub(crate) async fn accept_downstream_sessions<F>(
-    mut conn: H2Connection<Stream>,
+    conn: CorkedConnection,
     digest: Arc<Digest>,
     mut shutdown: ShutdownWatch,
     idle_timeout: Option<Duration>,
@@ -139,6 +165,7 @@ pub(crate) async fn accept_downstream_sessions<F>(
 ) where
     F: FnMut(HttpSession, StreamGuard),
 {
+    let CorkedConnection { mut conn, uncork } = conn;
     let mut shutdown_initiated = false;
     // Per-connection budget for malformed streams (see MAX_MALFORMED_STREAMS_PER_CONN).
     let mut malformed_streams = 0usize;
@@ -146,12 +173,13 @@ pub(crate) async fn accept_downstream_sessions<F>(
     let active = Arc::new(ActiveSessions::new());
     loop {
         let h2_stream = if shutdown_initiated {
-            HttpSession::from_h2_conn_with_malformed_budget(
-                &mut conn,
-                digest.clone(),
-                &mut malformed_streams,
-            )
-            .await
+            uncork
+                .flush_when_idle(HttpSession::from_h2_conn_with_malformed_budget(
+                    &mut conn,
+                    digest.clone(),
+                    &mut malformed_streams,
+                ))
+                .await
         } else {
             tokio::select! {
                 // Poll the shutdown signal first so a concurrent signal is
@@ -163,11 +191,11 @@ pub(crate) async fn accept_downstream_sessions<F>(
                     shutdown_initiated = true;
                     continue;
                 }
-                h2_stream = HttpSession::from_h2_conn_with_malformed_budget(
+                h2_stream = uncork.flush_when_idle(HttpSession::from_h2_conn_with_malformed_budget(
                     &mut conn,
                     digest.clone(),
                     &mut malformed_streams,
-                ) => h2_stream,
+                )) => h2_stream,
                 // Any accepted stream cancels this future. The next iteration
                 // waits for all active streams to finish before starting a fresh
                 // idle period.
@@ -184,6 +212,7 @@ pub(crate) async fn accept_downstream_sessions<F>(
                 // It is common for the client to just disconnect TCP without
                 // properly closing H2. So we don't log the errors here
                 debug!("H2 error when accepting new stream {e}");
+                uncork.finish().await;
                 return;
             }
             // None means the connection is ready to be closed
@@ -432,11 +461,14 @@ impl HttpSession {
     /// evade the [`MAX_MALFORMED_STREAMS_PER_CONN`] bound by interleaving valid
     /// requests.
     /// Callers should initialize it to `0` once per connection.
-    async fn from_h2_conn_with_malformed_budget(
-        conn: &mut H2Connection<Stream>,
+    async fn from_h2_conn_with_malformed_budget<S>(
+        conn: &mut H2Connection<S>,
         digest: Arc<Digest>,
         malformed_streams: &mut usize,
-    ) -> Result<Option<H2Accept>> {
+    ) -> Result<Option<H2Accept>>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
         // NOTE: conn.accept().await is what drives the entire connection.
         let res = conn.accept().await.transpose().or_err(
             ErrorType::H2Error,

@@ -328,7 +328,7 @@ where
             });
 
             let h2_options = self.h2_options();
-            let h2_conn = match server::handshake(stream, h2_options).await {
+            let h2_conn = match server::handshake_corked(stream, h2_options).await {
                 Err(e) => {
                     error!("H2 handshake error {e}");
                     return None;
