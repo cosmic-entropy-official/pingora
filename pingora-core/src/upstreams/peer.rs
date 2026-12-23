@@ -261,6 +261,14 @@ pub trait Peer: Display + Clone {
         self.address().check_fd_match(fd)
     }
 
+    /// Whether the idle connection `stream` leads to this peer.
+    ///
+    /// By default this asks the kernel through [`Self::matches_fd`].
+    #[cfg(unix)]
+    fn matches_stream(&self, stream: &crate::protocols::Stream) -> bool {
+        self.matches_fd(stream.id())
+    }
+
     #[cfg(windows)]
     fn matches_sock<V: AsRawSocket>(&self, sock: V) -> bool {
         use crate::protocols::ConnSockReusable;
@@ -853,6 +861,19 @@ impl Peer for HttpPeer {
         } else {
             self.address().check_fd_match(fd)
         }
+    }
+
+    /// The address a connection leads to never changes, so once the stream knows it there is
+    /// no need for a system call per reuse. Anything but a clear match goes through
+    /// [`Peer::matches_fd`], which also logs it.
+    #[cfg(unix)]
+    fn matches_stream(&self, stream: &crate::protocols::Stream) -> bool {
+        let known = self.proxy.is_none()
+            && stream.get_socket_digest().is_some_and(|d| {
+                d.peer_addr()
+                    .is_some_and(|a| a.as_inet().is_some() && a == self.address())
+            });
+        known || self.matches_fd(stream.id())
     }
 
     #[cfg(windows)]
