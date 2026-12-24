@@ -361,7 +361,9 @@ impl TransportConnector {
                 let callback = self.keepalive_pool_callback.clone();
                 pingora_runtime::current_handle().spawn(async move {
                     loop {
-                        tokio::time::sleep(hot_pool::SWEEP_PERIOD).await;
+                        // Not tokio's: with a timer in its wheel the runtime works out the next
+                        // deadline, and reads the clock, every time this thread goes to wait.
+                        pingora_timeout::sleep(hot_pool::SWEEP_PERIOD).await;
                         let Some(old) = sweeping.sweep() else {
                             return;
                         };
