@@ -418,8 +418,8 @@ impl L4BufferSettings {
     }
 }
 
-/// tokio's [`BufWriter`](tokio::io::BufWriter), except that the buffer is allocated when
-/// something is buffered and freed again once a large one is empty. A large capacity then
+/// tokio's [`BufWriter`](tokio::io::BufWriter), except that a large buffer is allocated when
+/// something is buffered and freed again once it is empty. A large capacity then
 /// costs memory only on the connections that are writing.
 #[derive(Debug)]
 struct LazyBufWriter<W> {
@@ -434,9 +434,11 @@ impl<W> LazyBufWriter<W> {
     const KEEP: usize = 4 * 1024;
 
     fn new(capacity: usize, inner: W) -> Self {
+        // A small buffer is there from the start, so that writes need not check for it.
+        let kept = if capacity <= Self::KEEP { capacity } else { 0 };
         Self {
             inner,
-            buf: Vec::new(),
+            buf: Vec::with_capacity(kept),
             written: 0,
             capacity,
         }
@@ -460,10 +462,8 @@ impl<W> LazyBufWriter<W> {
     }
 
     /// Append to the buffer, which never holds more than `capacity`.
+    #[inline]
     fn push(&mut self, data: &[u8]) {
-        if self.buf.capacity() == 0 && self.capacity <= Self::KEEP {
-            self.buf.reserve_exact(self.capacity);
-        }
         self.buf.extend_from_slice(data);
     }
 }
