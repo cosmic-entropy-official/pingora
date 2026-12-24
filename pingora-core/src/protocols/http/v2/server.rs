@@ -29,7 +29,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::ready;
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::Notify;
+
+use super::cork::{cork, Corked, Uncork};
 
 use crate::protocols::http::authority::{
     has_ambiguous_port_suffix, raw_target_authority, validate_request_authority_fields,
@@ -79,6 +82,13 @@ pub fn default_h2_options() -> H2Options {
 /// When `options` is [`None`], bounded defaults from [`default_h2_options`] are
 /// used. See [`H2Options`] for more details.
 pub async fn handshake(io: Stream, options: Option<H2Options>) -> Result<H2Connection<Stream>> {
+    handshake_on(io, options).await
+}
+
+async fn handshake_on<S>(io: S, options: Option<H2Options>) -> Result<H2Connection<S>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let options = options.unwrap_or_else(default_h2_options);
     let res = options.handshake(io).await;
 
@@ -93,6 +103,22 @@ pub async fn handshake(io: Stream, options: Option<H2Options>) -> Result<H2Conne
             e,
         ),
     }
+}
+
+/// A downstream connection whose writes are collected per poll (see [`super::cork`]).
+pub(crate) struct CorkedConnection {
+    conn: H2Connection<Corked<Stream>>,
+    uncork: Uncork<Stream>,
+}
+
+/// [`handshake`] for [`accept_downstream_sessions`].
+pub(crate) async fn handshake_corked(
+    io: Stream,
+    options: Option<H2Options>,
+) -> Result<CorkedConnection> {
+    let (io, uncork) = cork(io);
+    let conn = uncork.flush_when_idle(handshake_on(io, options)).await?;
+    Ok(CorkedConnection { conn, uncork })
 }
 
 /// Drive a server-side HTTP/2 connection's accept loop, dispatching each new
@@ -131,7 +157,7 @@ pub async fn handshake(io: Stream, options: Option<H2Options>) -> Result<H2Conne
 // TODO: add a per-connection drain timeout to bound how long a single
 // misbehaving client can keep this task alive after GOAWAY.
 pub(crate) async fn accept_downstream_sessions<F>(
-    mut conn: H2Connection<Stream>,
+    conn: CorkedConnection,
     digest: Arc<Digest>,
     mut shutdown: ShutdownWatch,
     idle_timeout: Option<Duration>,
@@ -139,6 +165,7 @@ pub(crate) async fn accept_downstream_sessions<F>(
 ) where
     F: FnMut(HttpSession, StreamGuard),
 {
+    let CorkedConnection { mut conn, uncork } = conn;
     let mut shutdown_initiated = false;
     // Per-connection budget for malformed streams (see MAX_MALFORMED_STREAMS_PER_CONN).
     let mut malformed_streams = 0usize;
@@ -146,12 +173,13 @@ pub(crate) async fn accept_downstream_sessions<F>(
     let active = Arc::new(ActiveSessions::new());
     loop {
         let h2_stream = if shutdown_initiated {
-            HttpSession::from_h2_conn_with_malformed_budget(
-                &mut conn,
-                digest.clone(),
-                &mut malformed_streams,
-            )
-            .await
+            uncork
+                .flush_when_idle(HttpSession::from_h2_conn_with_malformed_budget(
+                    &mut conn,
+                    digest.clone(),
+                    &mut malformed_streams,
+                ))
+                .await
         } else {
             tokio::select! {
                 // Poll the shutdown signal first so a concurrent signal is
@@ -163,11 +191,11 @@ pub(crate) async fn accept_downstream_sessions<F>(
                     shutdown_initiated = true;
                     continue;
                 }
-                h2_stream = HttpSession::from_h2_conn_with_malformed_budget(
+                h2_stream = uncork.flush_when_idle(HttpSession::from_h2_conn_with_malformed_budget(
                     &mut conn,
                     digest.clone(),
                     &mut malformed_streams,
-                ) => h2_stream,
+                )) => h2_stream,
                 // Any accepted stream cancels this future. The next iteration
                 // waits for all active streams to finish before starting a fresh
                 // idle period.
@@ -184,6 +212,7 @@ pub(crate) async fn accept_downstream_sessions<F>(
                 // It is common for the client to just disconnect TCP without
                 // properly closing H2. So we don't log the errors here
                 debug!("H2 error when accepting new stream {e}");
+                uncork.finish().await;
                 return;
             }
             // None means the connection is ready to be closed
@@ -423,11 +452,14 @@ impl HttpSession {
     /// evade the [`MAX_MALFORMED_STREAMS_PER_CONN`] bound by interleaving valid
     /// requests.
     /// Callers should initialize it to `0` once per connection.
-    async fn from_h2_conn_with_malformed_budget(
-        conn: &mut H2Connection<Stream>,
+    async fn from_h2_conn_with_malformed_budget<S>(
+        conn: &mut H2Connection<S>,
         digest: Arc<Digest>,
         malformed_streams: &mut usize,
-    ) -> Result<Option<H2Accept>> {
+    ) -> Result<Option<H2Accept>>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
         // NOTE: conn.accept().await is what drives the entire connection.
         let res = conn.accept().await.transpose().or_err(
             ErrorType::H2Error,
@@ -626,9 +658,19 @@ impl HttpSession {
             return Ok(());
         }
 
+        if header.status == StatusCode::EARLY_HINTS && self.response_written.is_none() {
+            // 103 Early Hints go out as interim HEADERS frames (RFC 9113 8.1), before the
+            // final response, so browsers can start preloading.
+            let resp = Response::from_parts(header.as_owned_parts(), ());
+            return self.send_response.send_informational(resp).or_err(
+                ErrorType::WriteError,
+                "while writing h2 informational response to downstream",
+            );
+        }
+
         if header.status.is_informational() {
-            // ignore informational response 1xx header because send_response() can only be called once
-            // https://github.com/hyperium/h2/issues/167
+            // ignore other informational 1xx headers (100 Continue is h2's business, 101 does
+            // not exist in h2)
             debug!("ignoring informational headers");
             return Ok(());
         }
@@ -660,6 +702,39 @@ impl HttpSession {
         self.send_response_body = Some(body_writer);
         self.ended = self.ended || end;
         Ok(())
+    }
+
+    /// Whether the client sent (or can send) no request body.
+    pub fn has_no_request_body(&self) -> bool {
+        self.body_read == 0 && self.request_body_reader.is_end_stream()
+    }
+
+    /// Send a response header that is already complete: `Date` included, and without fields
+    /// that HTTP/2 forbids. It is not kept for [`Self::response_written`].
+    pub fn write_response_parts(&mut self, resp: Response<()>, end: bool) -> Result<()> {
+        let writer = self.send_response.send_response(resp, end).or_err(
+            ErrorType::WriteError,
+            "while writing h2 response to downstream",
+        )?;
+        self.send_response_body = Some(writer);
+        self.ended = end;
+        Ok(())
+    }
+
+    /// Hand over the whole response body at once, without waiting for the client's flow
+    /// control window: `h2` keeps `data` until all of it was sent. This ends the response.
+    pub fn write_whole_body(&mut self, data: Bytes) -> Result<()> {
+        let Some(writer) = self.send_response_body.as_mut().filter(|_| !self.ended) else {
+            return Err(Error::explain(
+                ErrorType::H2Error,
+                "try to send body before header is sent or after the end",
+            ));
+        };
+        self.body_sent += data.len();
+        self.ended = true;
+        writer
+            .send_data(data, true)
+            .or_err(ErrorType::WriteError, "while writing h2 response body")
     }
 
     /// Write response body to the client. See [Self::write_response_header] for how to use `end`.
@@ -1166,6 +1241,69 @@ mod test {
             "/test",
             &["host.example", "host.example"]
         )));
+    }
+
+    #[tokio::test]
+    async fn test_early_hints_sent_before_response() {
+        let (client, server) = duplex(65536);
+
+        let client = tokio::spawn(async move {
+            let (h2, connection) = h2::client::handshake(client).await.unwrap();
+            tokio::spawn(async move {
+                let _ = connection.await;
+            });
+            let mut h2 = h2.ready().await.unwrap();
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri("https://example.com/")
+                .body(())
+                .unwrap();
+            let (mut response, _) = h2.send_request(req, true).unwrap();
+            let hints = std::future::poll_fn(|cx| response.poll_informational(cx))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(hints.status(), StatusCode::EARLY_HINTS);
+            assert_eq!(hints.headers()["link"], "</a.css>; rel=preload; as=style");
+            assert_eq!(response.await.unwrap().status(), StatusCode::NO_CONTENT);
+        });
+
+        let mut connection = handshake(Box::new(server), None).await.unwrap();
+        let digest = Arc::new(Digest::default());
+        let Some(H2Accept::Session(mut session)) =
+            HttpSession::from_h2_conn(&mut connection, digest.clone())
+                .await
+                .unwrap()
+        else {
+            panic!("request did not reach the application");
+        };
+        let mut hints = ResponseHeader::build(StatusCode::EARLY_HINTS, None).unwrap();
+        hints
+            .insert_header("link", "</a.css>; rel=preload; as=style")
+            .unwrap();
+        session
+            .write_response_header(Box::new(hints), false)
+            .unwrap();
+        // other 1xx are still dropped
+        let cont = ResponseHeader::build(StatusCode::CONTINUE, None).unwrap();
+        session
+            .write_response_header(Box::new(cont), false)
+            .unwrap();
+        session
+            .write_response_header(
+                Box::new(ResponseHeader::build(StatusCode::NO_CONTENT, Some(0)).unwrap()),
+                true,
+            )
+            .unwrap();
+        // keep driving the connection until the client is done
+        let (_, client) = tokio::join!(
+            timeout(
+                Duration::from_secs(2),
+                HttpSession::from_h2_conn(&mut connection, digest)
+            ),
+            client
+        );
+        client.unwrap();
     }
 
     #[tokio::test]

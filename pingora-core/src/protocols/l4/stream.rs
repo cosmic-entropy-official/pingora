@@ -31,7 +31,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime};
 #[cfg(target_os = "linux")]
 use tokio::io::Interest;
-use tokio::io::{self, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, BufWriter, ReadBuf};
+use tokio::io::{self, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
 use tokio::net::TcpStream;
 #[cfg(unix)]
 use tokio::net::UnixStream;
@@ -418,22 +418,161 @@ impl L4BufferSettings {
     }
 }
 
+/// tokio's [`BufWriter`](tokio::io::BufWriter), except that a large buffer is allocated when
+/// something is buffered and freed again once it is empty. A large capacity then
+/// costs memory only on the connections that are writing.
+#[derive(Debug)]
+struct LazyBufWriter<W> {
+    inner: W,
+    buf: Vec<u8>,
+    written: usize,
+    capacity: usize,
+}
+
+impl<W> LazyBufWriter<W> {
+    /// Empty buffers up to this size are kept for the next write.
+    const KEEP: usize = 4 * 1024;
+
+    fn new(capacity: usize, inner: W) -> Self {
+        // A small buffer is there from the start, so that writes need not check for it.
+        let kept = if capacity <= Self::KEEP { capacity } else { 0 };
+        Self {
+            inner,
+            buf: Vec::with_capacity(kept),
+            written: 0,
+            capacity,
+        }
+    }
+
+    fn get_ref(&self) -> &W {
+        &self.inner
+    }
+
+    fn get_mut(&mut self) -> &mut W {
+        &mut self.inner
+    }
+
+    fn into_inner(self) -> W {
+        self.inner
+    }
+
+    #[cfg(target_os = "linux")]
+    fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
+
+    /// Append to the buffer, which never holds more than `capacity`.
+    #[inline]
+    fn push(&mut self, data: &[u8]) {
+        self.buf.extend_from_slice(data);
+    }
+}
+
+impl<W: AsyncWrite + Unpin> LazyBufWriter<W> {
+    fn poll_flush_buf(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        while self.written < self.buf.len() {
+            let n = std::task::ready!(
+                Pin::new(&mut self.inner).poll_write(cx, &self.buf[self.written..])
+            )?;
+            if n == 0 {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "failed to write the buffered data",
+                )));
+            }
+            self.written += n;
+        }
+        self.written = 0;
+        if self.buf.capacity() > Self::KEEP {
+            self.buf = Vec::new();
+        } else {
+            self.buf.clear();
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<W: AsyncRead + Unpin> AsyncRead for LazyBufWriter<W> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for LazyBufWriter<W> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.buf.len() + data.len() > self.capacity {
+            std::task::ready!(self.poll_flush_buf(cx))?;
+        }
+        if data.len() >= self.capacity {
+            Pin::new(&mut self.inner).poll_write(cx, data)
+        } else {
+            self.push(data);
+            Poll::Ready(Ok(data.len()))
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> {
+        std::task::ready!(self.poll_flush_buf(cx))?;
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> {
+        std::task::ready!(self.poll_flush_buf(cx))?;
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        if !self.inner.is_write_vectored() {
+            let first = bufs.iter().find(|b| !b.is_empty()).map_or(&[][..], |b| b);
+            return self.poll_write(cx, first);
+        }
+        let total = bufs.iter().fold(0usize, |n, b| n.saturating_add(b.len()));
+        if self.buf.len().saturating_add(total) > self.capacity {
+            std::task::ready!(self.poll_flush_buf(cx))?;
+        }
+        if total >= self.capacity {
+            Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+        } else {
+            for b in bufs {
+                self.push(b);
+            }
+            Poll::Ready(Ok(total))
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        true
+    }
+}
+
 /// The L4 buffers in front of a [`RawStreamWrapper`]: a read buffer over a write
 /// buffer, the same layering as tokio's [`BufStream`](tokio::io::BufStream).
 ///
 /// A zero read capacity leaves the read buffer out, because [`BufReader`] panics on
 /// a zero capacity. Reads then go straight to the raw stream, as they did through
-/// an empty `BufReader`. [`BufWriter`] accepts a zero capacity and writes straight
+/// an empty `BufReader`. [`LazyBufWriter`] accepts a zero capacity and writes straight
 /// through.
 #[derive(Debug)]
 enum BufferedStream {
-    UnbufferedRead(BufWriter<RawStreamWrapper>),
-    BufferedRead(BufReader<BufWriter<RawStreamWrapper>>),
+    UnbufferedRead(LazyBufWriter<RawStreamWrapper>),
+    BufferedRead(BufReader<LazyBufWriter<RawStreamWrapper>>),
 }
 
 impl BufferedStream {
     fn with_capacity(read: usize, write: usize, stream: RawStreamWrapper) -> Self {
-        let writer = BufWriter::with_capacity(write, stream);
+        let writer = LazyBufWriter::new(write, stream);
         if read == 0 {
             BufferedStream::UnbufferedRead(writer)
         } else {
@@ -441,14 +580,14 @@ impl BufferedStream {
         }
     }
 
-    fn writer(&self) -> &BufWriter<RawStreamWrapper> {
+    fn writer(&self) -> &LazyBufWriter<RawStreamWrapper> {
         match self {
             BufferedStream::UnbufferedRead(writer) => writer,
             BufferedStream::BufferedRead(reader) => reader.get_ref(),
         }
     }
 
-    fn writer_mut(&mut self) -> &mut BufWriter<RawStreamWrapper> {
+    fn writer_mut(&mut self) -> &mut LazyBufWriter<RawStreamWrapper> {
         match self {
             BufferedStream::UnbufferedRead(writer) => writer,
             BufferedStream::BufferedRead(reader) => reader.get_mut(),
@@ -485,7 +624,7 @@ impl AsyncRead for BufferedStream {
     }
 }
 
-// `BufReader` only forwards writes to the `BufWriter` under it, so write to the `BufWriter`
+// `BufReader` only forwards writes to the writer under it, so write to the `LazyBufWriter`
 // directly.
 impl AsyncWrite for BufferedStream {
     fn poll_write(
@@ -525,6 +664,8 @@ impl AsyncWrite for BufferedStream {
 pub struct Stream {
     // Use `Option` to be able to swap to adjust the buffer size. Always safe to unwrap
     stream: Option<BufferedStream>,
+    /// The size of the read buffer, 0 for none
+    read_capacity: usize,
     // the data put back at the front of the read buffer, in order to replay the read
     rewind_read_buf: Vec<Vec<u8>>,
     buffer_write: bool,
@@ -623,6 +764,49 @@ impl Stream {
         }
     }
 
+    /// Take the TCP socket out of the stream and away from the runtime, to do I/O on it by other
+    /// means. [`DetachedStream::attach`] makes it a stream again.
+    ///
+    /// The stream is returned as it was if it is not TCP, holds buffered data or records receive
+    /// timestamps. `Err(None)` means that the runtime failed to let go of the socket, which is
+    /// closed then.
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::result_large_err)]
+    pub fn detach(mut self) -> std::result::Result<DetachedStream, Option<Self>> {
+        let Some(buffered) = self.stream.take() else {
+            return Err(Some(self));
+        };
+        let read_empty = match &buffered {
+            BufferedStream::UnbufferedRead(_) => true,
+            BufferedStream::BufferedRead(r) => r.buffer().is_empty(),
+        };
+        let write_capacity = buffered.writer().capacity;
+        let raw = buffered.get_ref();
+        if !read_empty
+            || !buffered.writer().is_empty()
+            || !self.rewind_read_buf.is_empty()
+            || raw.enable_rx_ts
+            || !matches!(raw.stream, RawStream::Tcp(_))
+        {
+            self.stream = Some(buffered);
+            return Err(Some(self));
+        }
+        let RawStream::Tcp(tcp) = buffered.into_inner().stream else {
+            unreachable!("checked above");
+        };
+        match tcp.into_std() {
+            Ok(socket) => Ok(DetachedStream {
+                socket,
+                write_capacity,
+                rest: self,
+            }),
+            Err(e) => {
+                debug!("failed to take the socket from the runtime: {e}");
+                Err(None)
+            }
+        }
+    }
+
     /// Set the read and write buffer sizes
     /// It is only set later because of the malloc overhead in critical accept() path
     pub(crate) fn set_buffer(&mut self, buffer: L4BufferSettings) {
@@ -638,6 +822,38 @@ impl Stream {
             )
         });
         let _ = mem::replace(&mut self.stream, stream);
+        self.read_capacity = buffer.read_capacity();
+    }
+}
+
+/// A TCP connection outside of the runtime, made by [`Stream::detach`].
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+pub struct DetachedStream {
+    /// The socket, in non-blocking mode.
+    socket: std::net::TcpStream,
+    write_capacity: usize,
+    /// Everything but the socket.
+    rest: Stream,
+}
+
+#[cfg(target_os = "linux")]
+impl DetachedStream {
+    /// The socket, in non-blocking mode.
+    pub fn socket(&self) -> &std::net::TcpStream {
+        &self.socket
+    }
+
+    /// Give the socket back to the runtime.
+    pub fn attach(self) -> io::Result<Stream> {
+        let raw = RawStream::Tcp(TcpStream::from_std(self.socket)?);
+        let mut stream = self.rest;
+        stream.stream = Some(BufferedStream::with_capacity(
+            stream.read_capacity,
+            self.write_capacity,
+            RawStreamWrapper::new(raw),
+        ));
+        Ok(stream)
     }
 }
 
@@ -649,6 +865,7 @@ impl From<TcpStream> for Stream {
                 0,
                 RawStreamWrapper::new(RawStream::Tcp(s)),
             )),
+            read_capacity: 0,
             rewind_read_buf: Vec::new(),
             buffer_write: true,
             established_ts: SystemTime::now(),
@@ -672,6 +889,7 @@ impl From<virt::VirtualSocketStream> for Stream {
                 0,
                 RawStreamWrapper::new(RawStream::Virtual(s)),
             )),
+            read_capacity: 0,
             rewind_read_buf: Vec::new(),
             buffer_write: true,
             established_ts: SystemTime::now(),
@@ -696,6 +914,7 @@ impl From<UnixStream> for Stream {
                 0,
                 RawStreamWrapper::new(RawStream::Unix(s)),
             )),
+            read_capacity: 0,
             rewind_read_buf: Vec::new(),
             buffer_write: true,
             established_ts: SystemTime::now(),
@@ -806,8 +1025,12 @@ impl Drop for Stream {
         if let Some(t) = self.tracer.as_ref() {
             t.0.on_disconnected();
         }
+        let Some(stream) = self.stream.as_ref() else {
+            // the socket was taken by `detach`
+            return;
+        };
         /* use nodelay/local_addr function to detect socket status */
-        let ret = match &self.stream().get_ref().stream {
+        let ret = match &stream.get_ref().stream {
             RawStream::Tcp(s) => s.nodelay().err(),
             #[cfg(unix)]
             RawStream::Unix(s) => s.local_addr().err(),
@@ -1044,6 +1267,62 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use tokio::io::AsyncReadExt;
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn detached_stream_keeps_its_buffers() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (client, server) = tokio::join!(
+            TcpStream::connect(listener.local_addr().unwrap()),
+            listener.accept()
+        );
+        let mut client = client.unwrap();
+        let mut stream: Stream = server.unwrap().0.into();
+        stream.set_buffer(L4BufferSettings::default().read(4096).write(1000));
+
+        client.write_all(b"ab").await.unwrap();
+        assert_eq!(stream.read_u8().await.unwrap(), b'a');
+        // "b" is in the read buffer
+        let mut stream = stream.detach().unwrap_err().unwrap();
+        assert_eq!(stream.read_u8().await.unwrap(), b'b');
+
+        let detached = stream.detach().unwrap();
+        client.write_all(b"c").await.unwrap();
+        let mut stream = detached.attach().unwrap();
+        assert_eq!(stream.stream().writer().capacity, 1000);
+        assert_eq!(stream.read_u8().await.unwrap(), b'c');
+
+        stream.write_all(b"d").await.unwrap();
+        // "d" is in the write buffer
+        let mut stream = stream.detach().unwrap_err().unwrap();
+        stream.flush().await.unwrap();
+        assert_eq!(client.read_u8().await.unwrap(), b'd');
+    }
+
+    #[tokio::test]
+    async fn lazy_buf_writer_keeps_no_large_buffer() {
+        let (a, mut b) = tokio::io::duplex(1000);
+        let mut w = LazyBufWriter::new(64 * 1024, a);
+        assert_eq!(w.buf.capacity(), 0);
+        let data: Vec<u8> = (0..200_000u32).map(|i| (i / 7) as u8).collect();
+        let want = data.clone();
+        let peer = tokio::spawn(async move {
+            let mut got = Vec::new();
+            b.read_to_end(&mut got).await.unwrap();
+            got
+        });
+        // Buffered, past the capacity, and larger than the buffer.
+        w.write_all(&data[..10]).await.unwrap();
+        assert_eq!(w.buf.len(), 10);
+        w.write_all(&data[10..60_000]).await.unwrap();
+        w.write_all(&data[60_000..70_000]).await.unwrap();
+        w.write_all(&data[70_000..]).await.unwrap();
+        w.flush().await.unwrap();
+        assert_eq!(w.buf.capacity(), 0);
+        w.shutdown().await.unwrap();
+        drop(w);
+        assert!(peer.await.unwrap() == want);
+    }
     use tokio::io::AsyncWriteExt;
     use tokio::net::TcpListener;
     use tokio::sync::Notify;

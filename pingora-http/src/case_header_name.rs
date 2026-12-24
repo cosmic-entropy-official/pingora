@@ -15,6 +15,7 @@
 use crate::*;
 use bytes::Bytes;
 use http::header;
+use http::header::InvalidHeaderName;
 
 #[derive(Debug, Clone)]
 pub struct CaseHeaderName(Bytes);
@@ -38,6 +39,17 @@ impl CaseHeaderName {
 /// A trait that converts into case-sensitive header names.
 pub trait IntoCaseHeaderName {
     fn into_case_header_name(self) -> CaseHeaderName;
+
+    /// Convert into a [`HeaderName`] and the name with its case.
+    ///
+    /// A name that is a [`HeaderName`] already is not parsed again.
+    fn into_names(self) -> std::result::Result<(HeaderName, CaseHeaderName), InvalidHeaderName>
+    where
+        Self: Sized,
+    {
+        let case = self.into_case_header_name();
+        Ok((HeaderName::from_bytes(case.as_slice())?, case))
+    }
 }
 
 impl IntoCaseHeaderName for CaseHeaderName {
@@ -62,11 +74,20 @@ impl IntoCaseHeaderName for HeaderName {
     fn into_case_header_name(self) -> CaseHeaderName {
         CaseHeaderName(titled_header_name(&self))
     }
+
+    fn into_names(self) -> std::result::Result<(HeaderName, CaseHeaderName), InvalidHeaderName> {
+        let case = CaseHeaderName(titled_header_name(&self));
+        Ok((self, case))
+    }
 }
 
 impl IntoCaseHeaderName for &HeaderName {
     fn into_case_header_name(self) -> CaseHeaderName {
         CaseHeaderName(titled_header_name(self))
+    }
+
+    fn into_names(self) -> std::result::Result<(HeaderName, CaseHeaderName), InvalidHeaderName> {
+        self.clone().into_names()
     }
 }
 
@@ -114,5 +135,19 @@ mod tests {
         assert_eq!("FoO".into_case_header_name().as_slice(), b"FoO");
         assert_eq!("FoO".to_string().into_case_header_name().as_slice(), b"FoO");
         assert_eq!(header::SERVER.into_case_header_name().as_slice(), b"Server");
+    }
+
+    #[test]
+    fn test_into_names() {
+        fn check(name: impl IntoCaseHeaderName, parsed: &str, case: &[u8]) {
+            let (n, c) = name.into_names().unwrap();
+            assert_eq!((n.as_str(), c.as_slice()), (parsed, case));
+        }
+        check("FoO", "foo", b"FoO");
+        check("FoO".to_string(), "foo", b"FoO");
+        check(header::SERVER, "server", b"Server");
+        check(&header::SERVER, "server", b"Server");
+        check(HeaderName::from_static("x-foo"), "x-foo", b"x-foo");
+        assert!("a b".into_names().is_err());
     }
 }
